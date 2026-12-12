@@ -363,6 +363,7 @@ static void rule_test(Target *t) {
     if (!cmd || cmd->t != V_LIST) terr(t, "cmd must be a list");
     Strs data = {0};
     resolve_srcs(t, "data", &data);
+    resolve_srcs(t, "tools", &data); /* (programs the test runs from outside the workspace: their content is keyed) */
     for (int s = 0; s < shards; s++) {
         Action *a = graph_new_action(G);
         for (int i = 0; i < cmd->n; i++) {

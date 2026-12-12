@@ -48,7 +48,7 @@ Template words: `$cc $copts $src $srcs $out $objs $libs $linkopts`; any other wo
 | `c_binary` | as `objects`, plus `out` (default the name), `objs` (labels whose objects are linked), `deps` (labels whose outputs, e.g. archives, are `$libs`), `linkopts`, `link` (default `["$cc","$copts","-o","$out","$objs","$libs","$linkopts"]`), `onestep = True` (compile and link in one command: `$srcs` in place of `$objs`) |
 | `c_binaries` | one `onestep` `c_binary` per source: `build/<pkg>/<out_dir>/<src without .c>` |
 | `gen` | `cmd` (a list: argv; or a string: `/bin/sh -c`, with `$(SRCS) $(OUTS) $(OUT) $(OUT_DIR)`), `srcs`, `outs`, `out_dirs` (directories written whole: removed before the command, stored file by file with modes and links, restored whole; an input under or holding one depends on it), `tools`, `env`, `cache` |
-| `test` | `cmd` (argv; a label is replaced by its outputs), `data`, `env`, `shards` (N actions with `MB_SHARD`, `MB_SHARDS`), `cache` (default True: a passing test with the same key does not rerun). Logs: `build/.mb/test/...` |
+| `test` | `cmd` (argv; a label is replaced by its outputs), `data`, `tools` (files outside the workspace it runs, an mcc: keyed by content), `env`, `shards` (N actions with `MB_SHARD`, `MB_SHARDS`), `cache` (default True: a passing test with the same key does not rerun). Logs: `build/.mb/test/...` |
 | `copy` | `srcs` to `build/<pkg>/<out_dir>/` |
 | `filegroup` / `alias` | `srcs` / `actual` |
 
