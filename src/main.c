@@ -2,8 +2,10 @@
      microbuild [build] [TARGET...]     build (default: the root package's `default` target, else all of its targets)
      microbuild test [TARGET...]        build and run tests (default: every test of the root package)
      microbuild query [TARGET...]       list targets; --outputs, --actions
+     microbuild gc                      trim the cache to MICROBUILD_CACHE_MAX (default 20G; also hourly, automatically)
      microbuild version
-   Options: -j N (MICROBUILD_JOBS; default the CPUs), -k (keep going), -v (print each command), --nice N
+   Options: -j N (MICROBUILD_JOBS; default the CPUs), -k (keep going), -v (print each command), -n (print what would run,
+   as make -n; changes nothing), -s (quiet: only failures and the actions' own output), --nice N
    (MICROBUILD_NICE), --platform P, -C DIR. The cache: $MICROBUILD_CACHE, default ~/.cache/microbuild. */
 #include "mb.h"
 #include <limits.h>
@@ -50,7 +52,7 @@ static char *host_platform(void) {
 }
 
 static void usage(void) {
-    fputs("usage: microbuild [build|test|query|version] [-j N] [-k] [-v] [--nice N] [--platform P] [-C DIR] [TARGET...]\n", stderr);
+    fputs("usage: microbuild [build|test|query|version] [-j N] [-k] [-v] [-n] [-s] [--nice N] [--platform P] [-C DIR] [TARGET...]\n", stderr);
     exit(2);
 }
 
@@ -63,7 +65,8 @@ int main(int argc, char **argv) {
     int qouts = 0, qacts = 0;
     Strs targets = {0};
     int i = 1;
-    if (argc > 1 && (!strcmp(argv[1], "build") || !strcmp(argv[1], "test") || !strcmp(argv[1], "query") || !strcmp(argv[1], "version")))
+    if (argc > 1 && (!strcmp(argv[1], "build") || !strcmp(argv[1], "test") || !strcmp(argv[1], "query") || !strcmp(argv[1], "version") ||
+                     !strcmp(argv[1], "gc")))
         cmd = argv[i++];
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -71,6 +74,8 @@ int main(int argc, char **argv) {
         else if (starts_with(a, "-j") && a[2]) o.jobs = atoi(a + 2);
         else if (!strcmp(a, "-k")) o.keep_going = 1;
         else if (!strcmp(a, "-v")) o.verbose = 1;
+        else if (!strcmp(a, "-n")) o.dry = 1;
+        else if (!strcmp(a, "-s")) o.quiet = 1;
         else if (!strcmp(a, "--nice") && i + 1 < argc) o.nice = atoi(argv[++i]);
         else if (!strcmp(a, "--platform") && i + 1 < argc) platform = argv[++i];
         else if (!strcmp(a, "-C") && i + 1 < argc) {
@@ -83,6 +88,21 @@ int main(int argc, char **argv) {
     if (o.jobs < 1) o.jobs = 1;
     if (!strcmp(cmd, "version")) {
         printf("microbuild %s\n", MB_VERSION);
+        return 0;
+    }
+    /* the cache's limit: MICROBUILD_CACHE_MAX bytes (K, M, G suffixes; default 20G) */
+    int64_t cmax = 20ll << 30;
+    if (getenv("MICROBUILD_CACHE_MAX")) {
+        char *e;
+        double v = strtod(getenv("MICROBUILD_CACHE_MAX"), &e);
+        cmax = (int64_t)(v * (*e == 'G' ? 1 << 30 : *e == 'M' ? 1 << 20 : *e == 'K' ? 1 << 10 : 1));
+    }
+    if (!strcmp(cmd, "gc")) {
+        const char *cd = getenv("MICROBUILD_CACHE");
+        char *cdir = cd ? xstrdup(cd) : fmt("%s/.cache/microbuild", getenv("HOME") ? getenv("HOME") : "/tmp");
+        store_open(cdir);
+        cache_gc(cmax, 1);
+        store_close();
         return 0;
     }
     double t0 = now_s();
@@ -138,6 +158,7 @@ int main(int argc, char **argv) {
     }
     if (getenv("MICROBUILD_TIMES")) fprintf(stderr, "microbuild: load + analysis %.3f s\n", now_s() - t0);
     int r = run_graph(&w, &g, &o);
+    if (!o.dry) cache_autogc(cmax);
     store_close();
     if (getenv("MICROBUILD_TIMES")) fprintf(stderr, "microbuild: total %.3f s\n", now_s() - t0);
     return r;

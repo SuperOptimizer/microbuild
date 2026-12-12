@@ -66,6 +66,10 @@ int cas_get_buf(Dig d, Buf *out);
 int ac_get(const char *ns, Dig key, Buf *out); /* small records, zstd'd: ns "a" action results, "m" manifests */
 int ac_put(const char *ns, Dig key, const void *p, size_t n);
 const char *cache_dir(void);
+void cache_touch_blob(Dig d);
+void cache_touch_ac(const char *ns, Dig d);
+int64_t cache_gc(int64_t max, int verbose);
+void cache_autogc(int64_t max);
 
 /* lang.c: the build-file language */
 enum { V_NONE, V_BOOL, V_INT, V_STR, V_LIST, V_DICT };
@@ -130,13 +134,14 @@ struct Action {
     char *log;
     double t0;
     int hit;
+    int restoring; /* a child is restoring its outputs from the cache */
 };
 typedef struct { Action **a; int n, cap; } Graph;
 void graph_add_target(Ws *w, Graph *g, Target *t);
 Action *graph_new_action(Graph *g);
 
 /* exec.c */
-typedef struct { int jobs; int verbose; int keep_going; int explain; int nice; } Opts;
+typedef struct { int jobs; int verbose; int keep_going; int explain; int nice; int dry; int quiet; } Opts;
 int run_graph(Ws *w, Graph *g, Opts *o);
 Dig tool_identity(const char *tool);
 Dig host_cpu_id(void);

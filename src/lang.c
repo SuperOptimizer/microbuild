@@ -5,7 +5,7 @@
      sum   := term (('+' | '%') term)*
      term  := STR | INT | NAME | NAME '(' args ')' | '[' exprs ']' | '{' (expr ':' expr),* '}' | '(' expr ')'
    Built-ins: glob(include, exclude=[]), select({platform: value, "default": value}), env(NAME, default),
-   dir(path) (make's $(dir)), exists(path), workspace(out="build"), and the rules (each a call with keyword arguments, `name` among them). */
+   dir(path) (make's $(dir)), exists(path), words(string), workspace(out="build"), and the rules (each a call with keyword arguments, `name` among them). */
 #include "mb.h"
 #include <ctype.h>
 #include <stdlib.h>
@@ -260,6 +260,18 @@ static Val *call(P *p, const char *fn) {
         Val *v = v_new(V_STR);
         v->s = xstrndup(pos->a[0]->s, (size_t)(sl - pos->a[0]->s) + 1);
         return v;
+    }
+    if (!strcmp(fn, "words")) { /* a string split on whitespace: flags from an environment variable */
+        if (!pos->n || pos->a[0]->t != V_STR) perr(p, "words() needs a string");
+        Val *l = v_list();
+        for (char *c = pos->a[0]->s; *c;) {
+            while (*c && isspace((unsigned char)*c)) c++;
+            char *e = c;
+            while (*e && !isspace((unsigned char)*e)) e++;
+            if (e > c) v_push(l, v_str(xstrndup(c, (size_t)(e - c))));
+            c = e;
+        }
+        return l;
     }
     if (!strcmp(fn, "exists")) {
         if (!pos->n || pos->a[0]->t != V_STR) perr(p, "exists() needs a path");

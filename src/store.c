@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <time.h>
 #include <unistd.h>
 #include <zstd.h>
 
@@ -84,7 +86,13 @@ static int zcomp(const void *p, size_t n, Buf *out, int level) {
         out->cap = cap + 1;
         out->p = xrealloc(out->p, out->cap);
     }
-    size_t r = ZSTD_compress(out->p, cap, p, n, level);
+    /* with zstd's frame checksum: a restore is verified by decompressing, not by rehashing */
+    static ZSTD_CCtx *cx;
+    if (!cx) cx = ZSTD_createCCtx();
+    ZSTD_CCtx_reset(cx, ZSTD_reset_session_and_parameters);
+    ZSTD_CCtx_setParameter(cx, ZSTD_c_compressionLevel, level);
+    ZSTD_CCtx_setParameter(cx, ZSTD_c_checksumFlag, 1);
+    size_t r = ZSTD_compress2(cx, out->p, cap, p, n);
     if (ZSTD_isError(r)) return -1;
     out->n = r;
     return 0;
@@ -105,7 +113,7 @@ void store_open(const char *dir) {
     if (mkdirs(cdir)) die("cannot create the cache %s", cdir);
     Buf z = {0}, b = {0};
     char *sp = statpath();
-    if (readfile(sp, &z) == 0 && z.n && zdecomp(&z, &b) == 0 && b.n >= 4 && !memcmp(b.p, "MBS1", 4)) {
+    if (readfile(sp, &z) == 0 && z.n && zdecomp(&z, &b) == 0 && b.n >= 4 && !memcmp(b.p, "MBS2", 4)) {
         const char *p = b.p + 4, *end = b.p + b.n;
         while (p + 2 <= end) {
             uint16_t l;
@@ -135,7 +143,7 @@ void store_open(const char *dir) {
 void store_close(void) {
     if (!dirty) return;
     Buf b = {0}, z = {0};
-    bput(&b, "MBS1", 4);
+    bput(&b, "MBS2", 4);
     for (size_t i = 0; i < tcap; i++) {
         Ent *e = &tab[i];
         if (!e->path || e->racy) continue;
@@ -194,11 +202,26 @@ static int hash_fd(int fd, Dig *d) {
     return 0;
 }
 
+/* the stat cache is keyed by absolute path: one cache serves every checkout */
+static char cwdbuf[4096];
+static size_t cwdlen;
+static const char *abskey(const char *path, char *buf, size_t n) {
+    if (path[0] == '/') return path;
+    if (!cwdlen) {
+        if (!getcwd(cwdbuf, sizeof cwdbuf)) return path;
+        cwdlen = strlen(cwdbuf);
+    }
+    snprintf(buf, n, "%s/%s", cwdbuf, path);
+    return buf;
+}
+void store_chdir(void) { cwdlen = 0; }
 int file_digest(const char *path, Dig *d, int *mode) {
     struct stat st;
     if (stat(path, &st)) return -1;
     if (mode) *mode = (int)(st.st_mode & 07777);
-    Ent *e = lookup(path, 0);
+    char kb[8192];
+    const char *key = abskey(path, kb, sizeof kb);
+    Ent *e = lookup(key, 0);
     if (e && same(e, &st)) {
         *d = e->d;
         return 0;
@@ -213,13 +236,14 @@ int file_digest(const char *path, Dig *d, int *mode) {
     int r = hash_fd(fd, d);
     close(fd);
     if (r) return -1;
-    fill(ent_put(path), &st, *d, 0);
+    fill(ent_put(key), &st, *d, 0);
     return 0;
 }
 void statcache_put(const char *path, Dig d) {
     struct stat st;
     if (stat(path, &st)) return;
-    fill(ent_put(path), &st, d, 1);
+    char kb[8192];
+    fill(ent_put(abskey(path, kb, sizeof kb)), &st, d, 1);
 }
 int file_fresh(const char *path, Dig want) {
     Dig d;
@@ -244,7 +268,7 @@ int cas_put_buf(const void *p, size_t n, Dig *d) {
     if (cas_has(*d)) return 0;
     Buf z = {0};
     int r = -1;
-    if (zcomp(p, n, &z, n > (1 << 20) ? 3 : 6) == 0) {
+    if (zcomp(p, n, &z, n > (1 << 20) ? 1 : 3) == 0) {
         char *bp = blobpath("cas", *d, ".zst");
         r = writefile_atomic(bp, z.p, z.n, 0444);
         free(bp);
@@ -266,10 +290,7 @@ int cas_get_buf(Dig d, Buf *out) {
     free(bp);
     if (!r) r = zdecomp(&z, out);
     free(z.p);
-    if (!r && !dig_eq(sha_buf(out->p, out->n), d)) {
-        warn("a corrupt blob in the cache: ignored");
-        r = -1;
-    }
+    if (r) warn("a damaged blob in the cache: ignored");
     return r;
 }
 int cas_get_file(Dig d, const char *path, int mode) {
@@ -305,4 +326,96 @@ int ac_put(const char *ns, Dig key, const void *p, size_t n) {
     }
     free(z.p);
     return r;
+}
+
+/* ---- keeping the cache's size: least recently used first ---- */
+/* a record or blob in use is touched when it is older than a day: its mtime is its last use */
+void cache_touch(const char *ns, Dig d, const char *ext) {
+    char *p = blobpath(ns, d, ext);
+    struct stat st;
+    if (stat(p, &st) == 0 && time(NULL) - st.st_mtime > 86400) utimensat(AT_FDCWD, p, NULL, 0);
+    free(p);
+}
+void cache_touch_blob(Dig d) { cache_touch("cas", d, ".zst"); }
+void cache_touch_ac(const char *ns, Dig d) {
+    char *e = fmt(".%s", ns);
+    cache_touch("ac", d, e);
+    free(e);
+}
+typedef struct { char *path; int64_t mtime; int64_t size; } F;
+static int fcmp(const void *a, const void *b) {
+    const F *x = a, *y = b;
+    return x->mtime < y->mtime ? -1 : x->mtime > y->mtime;
+}
+static void collect(const char *dir, F **fs, size_t *n, size_t *cap, int64_t *total) {
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *e;
+    while ((e = readdir(dp))) {
+        if (e->d_name[0] == '.') continue;
+        char *p = path_join(dir, e->d_name);
+        struct stat st;
+        if (lstat(p, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                collect(p, fs, n, cap, total);
+                free(p);
+                continue;
+            }
+            if (*n == *cap) {
+                *cap = *cap ? *cap * 2 : 4096;
+                *fs = xrealloc(*fs, *cap * sizeof **fs);
+            }
+            (*fs)[(*n)++] = (F){p, (int64_t)st.st_mtime, (int64_t)st.st_size};
+            *total += st.st_size;
+            continue;
+        }
+        free(p);
+    }
+    closedir(dp);
+}
+/* trim to 80 % of max bytes, oldest first; the stat cache forgets files that are gone. Returns the bytes kept. */
+int64_t cache_gc(int64_t max, int verbose) {
+    F *fs = NULL;
+    size_t n = 0, cap = 0;
+    int64_t total = 0, freed = 0;
+    char *cas = fmt("%s/cas", cdir), *ac = fmt("%s/ac", cdir);
+    collect(cas, &fs, &n, &cap, &total);
+    collect(ac, &fs, &n, &cap, &total);
+    qsort(fs, n, sizeof *fs, fcmp);
+    size_t removed = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (total - freed > max / 10 * 8) {
+            if (unlink(fs[i].path) == 0) {
+                freed += fs[i].size;
+                removed++;
+            }
+        }
+        free(fs[i].path);
+    }
+    free(fs);
+    free(cas);
+    free(ac);
+    size_t gone = 0;
+    for (size_t i = 0; i < tcap; i++)
+        if (tab[i].path && access(tab[i].path, F_OK)) {
+            tab[i].racy = 1; /* (not saved) */
+            gone++;
+            dirty = 1;
+        }
+    if (verbose)
+        fprintf(stderr, "microbuild: the cache: %.1f MB in %zu files, %zu removed (%.1f MB); %zu stale stat entries dropped\n",
+                (double)total / 1e6, n, removed, (double)freed / 1e6, gone);
+    return total - freed;
+}
+/* at most once an hour (a stamp file's mtime), when over max */
+void cache_autogc(int64_t max) {
+    char *stamp = fmt("%s/gc.stamp", cdir);
+    struct stat st;
+    if (stat(stamp, &st) == 0 && time(NULL) - st.st_mtime < 3600) {
+        free(stamp);
+        return;
+    }
+    writefile_atomic(stamp, "", 0, 0644);
+    free(stamp);
+    cache_gc(max, 0);
 }

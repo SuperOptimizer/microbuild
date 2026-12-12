@@ -119,7 +119,7 @@ Dig tool_identity(const char *tool) {
         file_digest(rp, &d, NULL);
         sha_update(&s, d.b, 32);
         const char *b = strrchr(rp, '/') + 1;
-        if (strstr(b, "cc") || strstr(b, "clang")) {
+        if (!strcmp(b, "cc") || !strcmp(b, "c89") || !strcmp(b, "c99") || starts_with(b, "gcc") || strstr(b, "-gcc") || starts_with(b, "clang")) {
             /* cached by the binary's digest: these run the compiler */
             char h[65];
             dig_hex(d, h);
@@ -312,6 +312,7 @@ static void man_write(Dig pre, Strs *deps, Manifest *old) {
 }
 
 /* result: "o HEX MODE PATH" lines */
+static int DRY;
 static int result_restore(Dig key, Action *a, int *restored) {
     Buf b = {0};
     if (ac_get("a", key, &b)) return -1;
@@ -336,14 +337,24 @@ static int result_restore(Dig key, Action *a, int *restored) {
                 break;
             }
             n++;
+            cache_touch_blob(d);
             if (!file_fresh(path, d)) {
+                if (DRY) {
+                    if (!cas_has(d)) {
+                        ok = -1;
+                        break;
+                    }
+                    *restored = 1;
+                    p = e + 1;
+                    continue;
+                }
                 mkdirs_for(path);
                 if (cas_get_file(d, path, (int)mode)) {
                     ok = -1;
                     break;
                 }
                 *restored = 1;
-            } else {
+            } else if (!DRY) {
                 struct stat st;
                 if (stat(path, &st) == 0 && (st.st_mode & 07777) != mode) chmod(path, mode);
             }
@@ -352,16 +363,34 @@ static int result_restore(Dig key, Action *a, int *restored) {
     }
     free(b.p);
     if (!ok && n != a->outputs.n) ok = -1;
+    if (!ok) cache_touch_ac("a", key);
     return ok;
 }
+static char *logpath(Action *a);
+/* the digests the action's process stored (spawn), else stored here */
 static int result_store(Dig key, Action *a) {
-    Buf b = {0};
+    Buf b = {0}, res = {0};
     bputs(&b, MB_FORMAT "\n");
+    char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
+    int have = readfile(rp, &res) == 0;
+    unlink(rp);
+    free(rp);
+    char *line = have ? res.p : NULL;
     for (int i = 0; i < a->outputs.n; i++) {
         Dig d;
         struct stat st;
-        if (stat(a->outputs.v[i], &st) || cas_put_file(a->outputs.v[i], &d)) {
+        unsigned mode = 0;
+        if (line && hex_dig(line, &d) == 0 && sscanf(line + 64, " %o", &mode) == 1) {
+            line = strchr(line, '\n');
+            if (line) line++;
+            if (stat(a->outputs.v[i], &st)) {
+                free(b.p);
+                free(res.p);
+                return -1;
+            }
+        } else if (stat(a->outputs.v[i], &st) || cas_put_file(a->outputs.v[i], &d)) {
             free(b.p);
+            free(res.p);
             return -1;
         }
         statcache_put(a->outputs.v[i], d);
@@ -369,20 +398,22 @@ static int result_store(Dig key, Action *a) {
         dig_hex(d, h);
         bprintf(&b, "o %s %o %s\n", h, (unsigned)(st.st_mode & 07777), a->outputs.v[i]);
     }
+    free(res.p);
     int r = ac_put("a", key, b.p, b.n);
     free(b.p);
     return r;
 }
 
 /* the cache: a hit restores the outputs. 1 hit, 0 miss */
-static int lookup(Action *a) {
+/* the cache, changing nothing: 1 a hit (*restore: some outputs must come from the content store), 0 a miss */
+static int lookup(Action *a, int *restore) {
+    int saved = DRY, hit = 0, r = 0;
+    DRY = 1;
     if (a->depfile) {
         Manifest m = man_read(a->prekey);
-        int hit = 0;
         for (int k = 0; k < m.n && !hit; k++) {
             Dig fk;
-            int restored;
-            if (fullkey(a->prekey, &m.e[k], &fk) == 0 && result_restore(fk, a, &restored) == 0) {
+            if (fullkey(a->prekey, &m.e[k], &fk) == 0 && result_restore(fk, a, &r) == 0) {
                 a->key = fk;
                 hit = 1;
             }
@@ -392,11 +423,28 @@ static int lookup(Action *a) {
             free(m.e[k].v);
         }
         free(m.e);
-        return hit;
+    } else {
+        a->key = a->prekey;
+        hit = result_restore(a->key, a, &r) == 0;
     }
-    int restored;
-    a->key = a->prekey;
-    return result_restore(a->key, a, &restored) == 0;
+    DRY = saved;
+    *restore = hit && r;
+    return hit;
+}
+/* outputs a child restored: their digests into the stat cache, from the action's record */
+static void trust_outputs(Action *a) {
+    Buf b = {0};
+    if (ac_get("a", a->key, &b)) return;
+    for (char *p = b.p; p && *p;) {
+        char *e = strchr(p, '\n');
+        if (!e) break;
+        *e = 0;
+        Dig d;
+        char *path = p[0] == 'o' && strlen(p) > 68 ? strchr(p + 67, ' ') : NULL;
+        if (path && hex_dig(p + 2, &d) == 0) statcache_put(path + 1, d);
+        p = e + 1;
+    }
+    free(b.p);
 }
 
 static void parse_depfile(Action *a, Strs *deps) {
@@ -489,10 +537,43 @@ static pid_t spawn(Action *a, Opts *o) {
             close(nul);
         }
         extern char **environ;
-        environ = env.v;
-        execvp(argv.v[0], argv.v);
-        fprintf(stderr, "microbuild: cannot run %s: %s\n", argv.v[0], strerror(errno));
-        _exit(127);
+        pid_t cmd = fork();
+        if (cmd == 0) {
+            environ = env.v;
+            execvp(argv.v[0], argv.v);
+            fprintf(stderr, "microbuild: cannot run %s: %s\n", argv.v[0], strerror(errno));
+            _exit(127);
+        }
+        int st = 0;
+        while (cmd > 0 && waitpid(cmd, &st, 0) < 0 && errno == EINTR) {
+        }
+        if (cmd < 0 || WIFSIGNALED(st)) {
+            if (cmd > 0) {
+                signal(WTERMSIG(st), SIG_DFL);
+                kill(getpid(), WTERMSIG(st));
+            }
+            _exit(126);
+        }
+        /* storing the outputs here, in parallel with the other actions, not in microbuild's loop */
+        if (WEXITSTATUS(st) == 0 && !a->nocache) {
+            Buf res = {0};
+            int ok = 1;
+            for (int i = 0; i < a->outputs.n && ok; i++) {
+                Buf b = {0};
+                struct stat sb;
+                Dig d;
+                char h[65];
+                ok = stat(a->outputs.v[i], &sb) == 0 && readfile(a->outputs.v[i], &b) == 0 && cas_put_buf(b.p, b.n, &d) == 0;
+                if (ok) {
+                    dig_hex(d, h);
+                    bprintf(&res, "%s %o\n", h, (unsigned)(sb.st_mode & 07777));
+                }
+                free(b.p);
+            }
+            char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
+            if (ok) writefile_atomic(rp, res.p, res.n, 0644);
+        }
+        _exit(WEXITSTATUS(st));
     }
     free(lp);
     for (int i = 0; i < env.n; i++) free(env.v[i]);
@@ -537,6 +618,7 @@ static void print_log(const char *path, int full) {
 
 int run_graph(Ws *w, Graph *g, Opts *o) {
     ROOT = w->root;
+    DRY = o->dry;
     setenv("MB_OUTDIR", w->outdir, 1);
     const char *keep[] = {"PATH", "HOME", "TMPDIR", NULL};
     for (int i = 0; keep[i]; i++) {
@@ -578,6 +660,28 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
         /* start what's ready: cache hits complete at once */
         while (nready && !stop && running < o->jobs) {
             Action *a = g->a[ready[--nready]];
+            if (o->dry) {
+                /* make -n: print what would run; what depends on it would run too */
+                int would = a->state == 5;
+                if (!would) {
+                    char *missing = NULL;
+                    int rs;
+                    would = prekey(a, &a->prekey, &missing) || a->nocache || !lookup(a, &rs);
+                    free(missing);
+                }
+                if (would) {
+                    for (int i = 0; i < a->argv.n; i++) printf("%s%s", i ? " " : "", a->argv.v[i]);
+                    printf("\n");
+                    nrun++;
+                } else nhit++;
+                done++;
+                for (int k = 0; k < a->nrdeps; k++) {
+                    Action *r = g->a[a->rdeps[k]];
+                    if (would) r->state = 5;
+                    if (!--r->ndeps_left) ready[nready++] = a->rdeps[k];
+                }
+                continue;
+            }
             char *missing = NULL;
             if (prekey(a, &a->prekey, &missing)) {
                 fprintf(stderr, "microbuild: %s: the input %s is missing\n", a->desc, missing);
@@ -586,7 +690,23 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
                 if (!o->keep_going) stop = 1;
                 continue;
             }
-            if (!a->nocache && lookup(a)) {
+            int restore = 0;
+            if (!a->nocache && lookup(a, &restore)) {
+                if (restore) {
+                    /* outputs from the content store: in a child, in parallel */
+                    fflush(NULL);
+                    pid_t pid = fork();
+                    if (pid < 0) die("fork: %s", strerror(errno));
+                    if (pid == 0) {
+                        int r;
+                        _exit(result_restore(a->key, a, &r) ? 1 : 0);
+                    }
+                    a->pid = pid;
+                    a->state = 2;
+                    a->restoring = 1;
+                    running++;
+                    continue;
+                }
                 a->state = 3;
                 a->hit = 1;
                 nhit++;
@@ -634,14 +754,33 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
             if (g->a[i]->state == 2 && g->a[i]->pid == pid) a = g->a[i];
         if (!a) continue;
         running--;
-        nrun++;
         int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (a->restoring) {
+            a->restoring = 0;
+            if (!ok) {
+                /* the store failed it: run the action */
+                a->pid = spawn(a, o);
+                a->t0 = now_s();
+                running++;
+                continue;
+            }
+            trust_outputs(a);
+            a->state = 3;
+            a->hit = 1;
+            nhit++;
+            done++;
+            if (a->test) fprintf(stderr, "%s: passed (cached)\n", a->desc);
+            for (int k = 0; k < a->nrdeps; k++)
+                if (!--g->a[a->rdeps[k]]->ndeps_left) ready[nready++] = a->rdeps[k];
+            continue;
+        }
+        nrun++;
         char *lp = a->test ? xstrdup(a->outputs.v[0]) : logpath(a);
         if (a->test) {
             fprintf(stderr, "%s: %s (%.1f s)\n", a->desc, ok ? "passed" : "FAILED", now_s() - a->t0);
             if (!ok) print_log(lp, 0);
         } else {
-            if (!o->verbose) fprintf(stderr, "%s\n", a->desc);
+            if (!o->verbose && !o->quiet) fprintf(stderr, "%s\n", a->desc);
             print_log(lp, 1);
             unlink(lp);
         }
@@ -682,7 +821,12 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
             free(deps.v);
         }
         if (!a->nocache && stable) result_store(a->key, a);
-        else
+        else {
+            char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
+            unlink(rp);
+            free(rp);
+        }
+        if (a->nocache || !stable)
             for (int i = 0; i < a->outputs.n; i++) {
                 Dig d;
                 file_digest(a->outputs.v[i], &d, NULL);
@@ -693,6 +837,10 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
             if (!--g->a[a->rdeps[k]]->ndeps_left) ready[nready++] = a->rdeps[k];
     }
     int notrun = g->n - done - failed;
+    if (o->dry || (o->quiet && !failed && !notrun)) {
+        free(ready);
+        return 0;
+    }
     fprintf(stderr, "microbuild: %d actions: %d cached, %d run%s", g->n, nhit, nrun - (failed - ntest_fail) - ntest_fail, "");
     if (failed) fprintf(stderr, ", %d failed", failed);
     if (notrun) fprintf(stderr, ", %d not run", notrun);

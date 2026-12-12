@@ -44,6 +44,12 @@ mb test :t && grep -q passed "$T/out" && ok "test passes" || bad "test"
 mb test :t && grep -q "passed (cached)" "$T/out" && ok "a passing test is cached" || bad "test cache"
 printf 'int f(void) { return syntax error; }\n' > src/f.c && ! mb && [ ! -f build/src/f.o ] && ok "a failed compile leaves no output" || bad "failure"
 printf '#include "f.h"\nint f(void) { return 41; }\n' > src/f.c && mb && [ "$(ran)" = 0 ] && ok "fixed: from the cache" || bad "after fix ran $(ran)"
+[ -z "$("$MB" -n 2>/dev/null)" ] && ok "-n: up to date prints nothing" || bad "-n up to date"
+cp src/f.h "$T/f.h" && printf 'int f(void); /* y */\n' > src/f.h
+out=$("$MB" -n 2>/dev/null); f0=$(cksum < build/src/f.o)
+echo "$out" | grep -q -- "-c src/f.c" && echo "$out" | grep -q -- "-o build/app" && ok "-n: a header edit shows the compiles and what depends on them" || bad "-n header: $out"
+[ "$(cksum < build/src/f.o)" = "$f0" ] && mb && [ "$(ran)" = 2 ] && ok "-n changed nothing" || bad "-n changed something"
+cp "$T/f.h" src/f.h
 "$MB" query --actions :app | grep -q -- "-c src/main.c -o build/src/main.o" && ok "query --actions" || bad "query"
 
 [ $fails = 0 ] && echo "all passed" || echo "$fails failed"
