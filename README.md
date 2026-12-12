@@ -8,12 +8,18 @@ binary built by mcc. The design is in [docs/design.md](docs/design.md).
     microbuild                            # the root BUILD's `default` target (else all of its non-test targets)
     microbuild :examples //sub:lib        # targets
     microbuild test [:quick]              # tests (default: every test of the root BUILD)
+    microbuild build/libnwc.a             # an output path: only what that file needs
     microbuild query [--outputs|--actions] [TARGET...]
-    options: -j N (MICROBUILD_JOBS), -k, -v (print commands), --nice N (MICROBUILD_NICE), --platform P, -C DIR
+    microbuild gc                         # trim the cache to MICROBUILD_CACHE_MAX (default 20G; also hourly by itself)
+    microbuild lock hash [deps.lock]      # the lockfile's hash, byte for byte mkdeps.sh --hash's
+    options: -j N (MICROBUILD_JOBS), -k, -n (print what would run, as make -n), -s (quiet), -v (print commands),
+             --nice N (MICROBUILD_NICE), --platform P, -C DIR
 
 - **Workspace:** the top of the git checkout, or `$MICROBUILD_ROOT`. Every action runs there, with relative paths, as make does.
 - **Outputs:** they go to `build/<package>/...`, where make put them.
 - **Cache:** `$MICROBUILD_CACHE`, default `~/.cache/microbuild`. One cache serves every checkout and every process.
+- **Remote cache:** `MICROBUILD_REMOTE="coord cache"` (coordinator's HF-backed store; `tests/fakeremote.sh` is a stand-in).
+  It is read after a local miss. With `MICROBUILD_REMOTE_UPLOAD=1` (trusted builders only) outputs and records are uploaded.
 - **Environment:** actions see only PATH, HOME and TMPDIR plus what a rule declares in `env`. Declared variables enter the
   key, so an `MCC_*` knob changes the key instead of silently changing the output.
 
@@ -26,7 +32,9 @@ A subset of Starlark with no loops and no functions of your own:
     sorted and appended in pattern order, like make's `$(wildcard)`.
   - `select({"linux-x64": v, "default": w})`: picks on the target platform (`--platform`; the default is the host:
     `linux-x64`, `linux-arm64`, `darwin-arm64`).
-  - `env("NAME", default)`, `dir(path)` (make's `$(dir)`) and `exists(path)`.
+  - `env("NAME", default)`, `dir(path)` (make's `$(dir)`), `exists(path)` and `words(string)` (split on whitespace).
+  - `cksum([files])`: POSIX cksum of the files' concatenation, as a string.
+  - `x[i]` and `x[a:b]` index and slice lists and strings.
 - **Labels:** `:name` in the same BUILD, `//dir:name` in another. Source paths are relative to the BUILD file's directory.
 
 ### Rules
