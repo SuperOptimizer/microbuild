@@ -3,6 +3,7 @@
      microbuild test [TARGET...]        build and run tests (default: every test of the root package)
      microbuild query [TARGET...]       list targets; --outputs, --actions
      microbuild gc                      trim the cache to MICROBUILD_CACHE_MAX (default 20G; also hourly, automatically)
+     microbuild lock hash [FILE]        deps.lock's hash (mkdeps.sh --hash's normalisation)
      microbuild version
    Options: -j N (MICROBUILD_JOBS; default the CPUs), -k (keep going), -v (print each command), -n (print what would run,
    as make -n; changes nothing), -s (quiet: only failures and the actions' own output), --nice N
@@ -66,7 +67,7 @@ int main(int argc, char **argv) {
     Strs targets = {0};
     int i = 1;
     if (argc > 1 && (!strcmp(argv[1], "build") || !strcmp(argv[1], "test") || !strcmp(argv[1], "query") || !strcmp(argv[1], "version") ||
-                     !strcmp(argv[1], "gc")))
+                     !strcmp(argv[1], "gc") || !strcmp(argv[1], "lock")))
         cmd = argv[i++];
     for (; i < argc; i++) {
         const char *a = argv[i];
@@ -96,6 +97,42 @@ int main(int argc, char **argv) {
         char *e;
         double v = strtod(getenv("MICROBUILD_CACHE_MAX"), &e);
         cmax = (int64_t)(v * (*e == 'G' ? 1 << 30 : *e == 'M' ? 1 << 20 : *e == 'K' ? 1 << 10 : 1));
+    }
+    if (!strcmp(cmd, "lock")) {
+        /* lock hash [FILE]: sha256 of deps.lock normalised as mkdeps.sh --hash does: '#' to the end of a line dropped,
+           tabs to spaces, runs of spaces to one, trimmed, empty lines dropped, each line ended by one newline */
+        if (!targets.n || strcmp(targets.v[0], "hash")) die("usage: microbuild lock hash [FILE]");
+        const char *f = targets.n > 1 ? targets.v[1] : "deps.lock";
+        Buf in = {0}, out = {0};
+        if (readfile(f, &in)) die("cannot read %s", f);
+        for (char *l = in.p; l && *l;) {
+            char *e = strchr(l, '\n');
+            size_t n = e ? (size_t)(e - l) : strlen(l);
+            char *h = memchr(l, '#', n);
+            if (h) n = (size_t)(h - l);
+            Buf t = {0};
+            int sp = 0;
+            for (size_t i = 0; i < n; i++) {
+                char c = l[i] == '\t' ? ' ' : l[i];
+                if (c == ' ') {
+                    sp = 1;
+                    continue;
+                }
+                if (sp && t.n) bputc(&t, ' ');
+                sp = 0;
+                bputc(&t, c);
+            }
+            if (t.n) {
+                bput(&out, t.p, t.n);
+                bputc(&out, '\n');
+            }
+            free(t.p);
+            l = e ? e + 1 : NULL;
+        }
+        char hx[65];
+        dig_hex(sha_buf(out.p ? out.p : "", out.n), hx);
+        printf("%s\n", hx);
+        return 0;
     }
     if (!strcmp(cmd, "gc")) {
         const char *cd = getenv("MICROBUILD_CACHE");
