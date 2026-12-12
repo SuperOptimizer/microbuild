@@ -53,6 +53,7 @@ echo "$out" | grep -q -- "-c src/f.c" && echo "$out" | grep -q -- "-o build/app"
 cp "$T/f.h" src/f.h
 "$MB" query --actions :app | grep -q -- "-c src/main.c -o build/src/main.o" && ok "query --actions" || bad "query"
 
+rm -f build/libf.a build/app && mb build/libf.a && [ -f build/libf.a ] && [ ! -f build/app ] && ok "an output path as a target builds only it" || bad "output target"
 printf '# pins\nmicrocuda\thttps://example.invalid/microcuda  0123456789abcdef0123456789abcdef01234567   cuda # x\n\n  sassy https://example.invalid/sassy 89abcdef0123456789abcdef0123456789abcdef sass\r\n' > deps.lock
 want=$(sed 's/#.*//' deps.lock | tr '\t' ' ' | tr -s ' ' | sed 's/^ //;s/ $//' | grep -v '^$' | sha256sum | cut -d' ' -f1)
 [ "$("$MB" lock hash)" = "$want" ] && ok "lock hash: mkdeps.sh's normalisation" || bad "lock hash $("$MB" lock hash) != $want"

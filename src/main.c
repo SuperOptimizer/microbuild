@@ -52,6 +52,8 @@ static char *host_platform(void) {
 #endif
 }
 
+static int is_label_arg(const char *s) { return s[0] == ':' || (s[0] == '/' && s[1] == '/'); }
+
 static void usage(void) {
     fputs("usage: microbuild [build|test|query|version] [-j N] [-k] [-v] [-n] [-s] [--nice N] [--platform P] [-C DIR] [TARGET...]\n", stderr);
     exit(2);
@@ -173,7 +175,51 @@ int main(int argc, char **argv) {
         }
 
     Graph g = {0};
+    /* an output path as a target (build/libnwc.a): every root target analysed, then only what that file needs */
+    Strs files = {0};
+    for (int k = 0; k < labels.n; k++)
+        if (!is_label_arg(labels.v[k]) && !ws_find(&w, labels.v[k], "")) spush(&files, labels.v[k]);
+    if (files.n) {
+        for (int j = 0; j < w.nt; j++)
+            if (!*w.t[j]->pkg && strcmp(w.t[j]->rule, "test")) graph_add_target(&w, &g, w.t[j]);
+        char *keep = calloc((size_t)g.n, 1);
+        Strs want = {0};
+        for (int k = 0; k < files.n; k++) {
+            char *n = path_norm(files.v[k]);
+            spush_own(&want, n);
+        }
+        for (int changed = 1; changed;) {
+            changed = 0;
+            for (int i = 0; i < g.n; i++) {
+                if (keep[i]) continue;
+                for (int o2 = 0; o2 < g.a[i]->outputs.n && !keep[i]; o2++)
+                    if (sfind(&want, g.a[i]->outputs.v[o2]) >= 0) {
+                        keep[i] = 1;
+                        changed = 1;
+                        for (int q = 0; q < g.a[i]->inputs.n; q++) spush(&want, g.a[i]->inputs.v[q]);
+                    }
+            }
+        }
+        for (int k = 0; k < files.n; k++) {
+            int found = 0;
+            char *n = path_norm(files.v[k]);
+            for (int i = 0; i < g.n; i++)
+                if (keep[i] && sfind(&g.a[i]->outputs, n) >= 0) found = 1;
+            if (!found) die("no target or output %s", files.v[k]);
+            free(n);
+        }
+        int m = 0;
+        for (int i = 0; i < g.n; i++)
+            if (keep[i]) {
+                g.a[m] = g.a[i];
+                g.a[m]->id = m;
+                m++;
+            }
+        g.n = m;
+        free(keep);
+    }
     for (int k = 0; k < labels.n; k++) {
+        if (sfind(&files, labels.v[k]) >= 0) continue;
         Target *t = ws_find(&w, labels.v[k], "");
         if (!t) die("no target %s", labels.v[k]);
         if (!strcmp(cmd, "query") && !qouts && !qacts) {
