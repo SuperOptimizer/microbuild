@@ -171,6 +171,26 @@ and the gate call), so documented commands and the gate keep working; the shim g
 3. **mega**, then each split repo as it appears (sassy, microlibc, nvrm, microcuda, microrootfs), with their owners.
 4. Remote cache once coordinator's cache command exists; remote execution after.
 
+## Status (2026-12-11)
+- **Done:**
+  - the language;
+  - the objects, c_library, c_binary, c_binaries, gen, test (cached, sharded), copy and filegroup rules;
+  - keys with -MMD manifests, the stat cache, the zstd CAS/AC and early cutoff;
+  - parallel store and restore, -n, gc;
+  - the remote cache over the agreed `coord cache` CLI (tests/fakeremote.sh stands in until coordinator ships it).
+- **nwc:** `make` is a shim over microbuild (BUILD). Byte-identical outputs: 242 files.
+- **microc:** stage 0 has a BUILD. mcc and libc.a are byte-identical, and the cold build takes 15 s against 68 s (-j4).
+- **Next:**
+  - gpu_kernel, rootfs_image (microrootfs), install (desk-install), lockfile check/fetch;
+  - remote execution;
+  - the rest of microc's mk*.sh as gen rules;
+  - mega and the split repos.
+- **Learned:**
+  - GNU make's `$(wildcard)` sorts by the locale (glob(3) collates). The same tree linked mcc in another function
+    order under en_US.UTF-8 than under C. microbuild sorts by bytes; microc's Makefile now uses `$(sort ...)`.
+  - mcc writes the cwd into -g objects until `-ffile-prefix-map` (microc, a950) is installed. Until then the cwd is
+    in the key of such actions. With the map, the key drops it.
+
 ## Not doing
 No Python/Java, no daemon (the stat cache makes a daemon unnecessary for our tree sizes), no general rule language,
 no sandboxing by default (input checking instead), no network code in the tool.
