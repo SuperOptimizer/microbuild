@@ -34,6 +34,7 @@ A subset of Starlark with no loops and no functions of your own:
     `linux-x64`, `linux-arm64`, `darwin-arm64`).
   - `env("NAME", default)`, `dir(path)` (make's `$(dir)`), `exists(path)` and `words(string)` (split on whitespace).
   - `abspath(p)`: make's `$(abspath)`: p from the workspace root, made absolute lexically.
+  - `readfile(path, default)`: make's `$(shell cat F)`: the file's contents, trailing whitespace trimmed (an mcc install's VERSION).
   - `cksum([files])`: POSIX cksum of the files' concatenation, as a string.
   - `x[i]` and `x[a:b]` index and slice lists and strings.
 - **Labels:** `:name` in the same BUILD, `//dir:name` in another. Source paths are relative to the BUILD file's directory.
@@ -44,7 +45,7 @@ Template words: `$cc $copts $src $srcs $out $objs $libs $linkopts`; any other wo
 
 | rule | attributes |
 |---|---|
-| `objects` | `cc` (a path: its install directory is the toolchain; or a label: a compiler built here), `srcs`, `copts`, `per_src_copts` ({src: [flags appended]}), `inputs` (extra inputs of every compile), `per_src_inputs` ({src: [files]}: `#embed`s and the like), `obj_dir`, `flat` (objects by basename), `compile` (default `["$cc","$copts","-c","$src","-o","$out"]`), `compile_s` (for `.s`; default `["$cc","as","-o","$out","$src"]`). Objects go to `build/<pkg>/<obj_dir>/<src>.o`. `-MMD` in the flags: the `.d` is an output and its headers become inputs. |
+| `objects` | `cc` (a path: its install directory is the toolchain; or a label: a compiler built here), `srcs`, `copts`, `per_src_copts` ({src: [flags appended]}), `inputs` (extra inputs of every compile), `per_src_inputs` ({src: [files]}: `#embed`s and the like), `obj_dir`, `flat` (objects by basename), `obj_name` (the object's name, `%s` the source's stem: `"%s.cu.o"`, `"ultra_%s.o"`), `compile` (default `["$cc","$copts","-c","$src","-o","$out"]`), `compile_s` (for `.s`; default `["$cc","as","-o","$out","$src"]`). Objects go to `build/<pkg>/<obj_dir>/<src>.o`. `-MMD` in the flags: the `.d` is an output and its headers become inputs. |
 | `c_library` | as `objects`, plus `out` (default `lib<name>.a`) and `ar` (default `["$cc","ar","$out","$objs"]`) |
 | `c_binary` | as `objects`, plus `out` (default the name), `objs` (labels whose objects are linked), `deps` (labels whose outputs, e.g. archives, are `$libs`), `linkopts`, `link` (default `["$cc","$copts","-o","$out","$objs","$libs","$linkopts"]`), `onestep = True` (compile and link in one command: `$srcs` in place of `$objs`) |
 | `c_binaries` | one `onestep` `c_binary` per source: `build/<pkg>/<out_dir>/<src without .c>` |

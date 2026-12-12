@@ -178,7 +178,18 @@ static void compile_srcs(Target *t) {
         if (starts_with(inpkg, W->outdir) && inpkg[strlen(W->outdir)] == '/') inpkg += strlen(W->outdir) + 1;
         char *rel = flat ? base(inpkg) : xstrdup(inpkg);
         char *r2 = path_join(objdir, rel);
-        char *ro = swap_ext(r2, ".o");
+        char *ro;
+        const char *on = attr_str(t, "obj_name", NULL);
+        if (on) { /* obj_name: the object's name, %s the source's stem ("%s.cu.o", "ultra_%s.o"), in obj_dir */
+            char *b = base(inpkg), *dot = strrchr(b, '.');
+            if (dot) *dot = 0;
+            const char *pc = strstr(on, "%s");
+            if (!pc) terr(t, "obj_name needs a %s");
+            char *nm = fmt("%.*s%s%s", (int)(pc - on), on, b, pc + 2);
+            ro = path_join(objdir, nm);
+            free(nm);
+            free(b);
+        } else ro = swap_ext(r2, ".o");
         char *obj = outpath(t, ro);
         free(rel);
         free(r2);

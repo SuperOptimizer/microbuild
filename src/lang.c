@@ -254,6 +254,20 @@ static Val *call(P *p, const char *fn) {
         if (pos->n > 1) return pos->a[1];
         perr(p, fmt("env(): %s is not set and has no default", pos->a[0]->s));
     }
+    if (!strcmp(fn, "readfile")) { /* make's $(shell cat F): a file's contents, trailing whitespace trimmed; or the default */
+        if (!pos->n || pos->a[0]->t != V_STR) perr(p, "readfile() needs a path");
+        Buf b = {0};
+        if (readfile(pos->a[0]->s, &b)) {
+            free(b.p);
+            if (pos->n > 1) return pos->a[1];
+            perr(p, fmt("readfile(): no %s and no default", pos->a[0]->s));
+        }
+        while (b.n && (b.p[b.n - 1] == '\n' || b.p[b.n - 1] == ' ' || b.p[b.n - 1] == '\t' || b.p[b.n - 1] == '\r')) b.n--;
+        Val *v = v_new(V_STR);
+        v->s = xstrndup(b.p ? b.p : "", b.n);
+        free(b.p);
+        return v;
+    }
     if (!strcmp(fn, "abspath")) { /* make's $(abspath): a path from the workspace root made absolute, lexically */
         if (!pos->n || pos->a[0]->t != V_STR) perr(p, "abspath() needs a string");
         if (pos->a[0]->s[0] == '/') return v_str(path_norm(pos->a[0]->s));

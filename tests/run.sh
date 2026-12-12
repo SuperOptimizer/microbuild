@@ -59,6 +59,8 @@ printf 'gen(name = "stamp", outs = ["stamp.txt"], cmd = "echo %%s > $(OUT)" %% c
 [ "$(cat build/stamp.txt 2>/dev/null)" = "$want" ] && ok "cksum(): POSIX cksum of the concatenation" || { bad "cksum $(cat build/sub/stamp.txt) != $want"; cat "$T/out"; }
 printf 'gen(name = "ap", outs = ["ap.txt"], cmd = "echo " + abspath("src/../sub/x") + " " + abspath("/a/./b") + " > $(OUT)")\n' >> BUILD
 "$MB" :ap > "$T/out" 2>&1; [ "$(cat build/ap.txt 2>/dev/null)" = "$T/ws/sub/x /a/b" ] && ok "abspath()" || { bad "abspath: $(cat build/ap.txt)"; cat "$T/out"; }
+printf ' v9 \n' > ver.txt; printf 'gen(name = "rf", outs = ["rf.txt"], cmd = "echo [" + readfile("ver.txt") + "][" + readfile("nope", "d") + "] > $(OUT)")\n' >> BUILD
+"$MB" :rf > "$T/out" 2>&1; [ "$(cat build/rf.txt 2>/dev/null)" = "[ v9][d]" ] && ok "readfile()" || { bad "readfile: $(cat build/rf.txt)"; cat "$T/out"; }
 printf '# pins\nmicrocuda\thttps://example.invalid/microcuda  0123456789abcdef0123456789abcdef01234567   cuda # x\n\n  sassy https://example.invalid/sassy 89abcdef0123456789abcdef0123456789abcdef sass\r\n' > deps.lock
 want=$(sed 's/#.*//' deps.lock | tr '\t' ' ' | tr -s ' ' | sed 's/^ //;s/ $//' | grep -v '^$' | sha256sum | cut -d' ' -f1)
 [ "$("$MB" lock hash)" = "$want" ] && ok "lock hash: mkdeps.sh's normalisation" || bad "lock hash $("$MB" lock hash) != $want"
