@@ -6,7 +6,9 @@
    status and log also go up (namespace "r": "status N\nlog HEX\n"), so a failing remote test shows its log.
    The spec: "A len\nBYTES\n" per argv element, "E len\nBYTES\n" per declared env entry, "I HEX MODE PATH" per input
    file, "X HEX PATH" per input outside the workspace (a toolchain: the worker must have it, same digest), "O PATH"
-   per output, "D PATH" per out_dir. */
+   per output, "D PATH" per out_dir, "T len\nTOOL\n" the tool, "P len\nPATH\n" per input as the action lists it.
+   The worker recomputes the action's key from the spec and what it fetched, and refuses a mismatch (exit 75, no
+   result): a spec is a request, never a claim about a result. The client then runs the action itself. */
 #include "mb.h"
 #include <errno.h>
 #include <stdio.h>
@@ -24,6 +26,8 @@ int rexec_spec(Action *a, Dig key) {
     Buf b = {0};
     for (int i = 0; i < a->argv.n; i++) put_str(&b, 'A', a->argv.v[i]);
     for (int i = 0; i < a->env.n; i++) put_str(&b, 'E', a->env.v[i]);
+    if (a->tool) put_str(&b, 'T', a->tool);
+    for (int i = 0; i < a->inputs.n; i++) put_str(&b, 'P', a->inputs.v[i]);
     int r = 0;
     for (int i = 0; i < a->inputs.n && !r; i++) {
         const char *p = a->inputs.v[i];
@@ -141,14 +145,14 @@ int exec_spec_main(int argc, char **argv) {
     char *wd = tdir ? fmt("%s/mbexec.XXXXXX", tdir) : xstrdup(tmpl);
     if (!mkdtemp(wd)) return 2;
     if (chdir(wd)) return 2;
-    Strs args = {0}, env = {0}, outs = {0}, dirs = {0};
+    Strs args = {0}, env = {0}, outs = {0}, dirs = {0}, tool = {0}, ins = {0};
     int bad = 0;
     for (char *p = spec.p; p && *p && !bad;) {
         char *e = strchr(p, '\n');
         if (!e) break;
-        if (p[0] == 'A' || p[0] == 'E') {
+        if (p[0] == 'A' || p[0] == 'E' || p[0] == 'T' || p[0] == 'P') {
             size_t n = strtoul(p + 2, NULL, 10);
-            spush_own(p[0] == 'A' ? &args : &env, xstrndup(e + 1, n));
+            spush_own(p[0] == 'A' ? &args : p[0] == 'E' ? &env : p[0] == 'T' ? &tool : &ins, xstrndup(e + 1, n));
             p = e + 1 + n + 1;
             continue;
         }
@@ -184,7 +188,23 @@ int exec_spec_main(int argc, char **argv) {
         p = e + 1;
     }
     free(spec.p);
-    if (bad || !args.n) return 2;
+    if (bad || !args.n) return 75;
+    /* a spec is a request, not a claim: the key recomputed from it and the files fetched (and this machine's
+       toolchain) must be the one asked for, or nothing is run and nothing stored */
+    {
+        Action w = {0};
+        w.argv = args;
+        w.env = env;
+        w.outputs = outs;
+        w.outdirs = dirs;
+        w.inputs = ins;
+        w.tool = tool.n ? tool.v[0] : NULL;
+        Dig k2;
+        if (action_key(&w, wd, &k2) || memcmp(k2.b, key.b, 32)) {
+            fprintf(stderr, "microbuild exec-spec: the spec's key does not match what it describes here (another toolchain?): refused\n");
+            return 75;
+        }
+    }
     /* the environment: this machine's PATH, HOME, TMPDIR, then the action's declared env */
     Strs cenv = {0};
     const char *keep[] = {"PATH", "HOME", "TMPDIR"};

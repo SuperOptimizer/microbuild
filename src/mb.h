@@ -164,6 +164,7 @@ int oci_main(int argc, char **argv);
 int install_main(int argc, char **argv);
 int exec_spec_main(int argc, char **argv);
 int rexec_spec(Action *a, Dig key);
+int action_key(Action *a, const char *root, Dig *out);
 extern char *mb_self;
 Dig host_cpu_id(void);
 

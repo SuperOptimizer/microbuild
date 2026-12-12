@@ -261,6 +261,12 @@ static int prekey(Action *a, Dig *out, char **missing) {
     return r;
 }
 /* the full key from a pre-key and a list of discovered inputs; -1 when one of them is gone */
+/* an action's key from its fields and the files as they are here (exec-spec: the worker's check of a spec; root:
+   the workspace, for actions whose key holds it) */
+int action_key(Action *a, const char *root, Dig *out) {
+    ROOT = root;
+    return prekey(a, out, NULL);
+}
 static int fullkey(Dig pre, Strs *deps, Dig *out) {
     Sha s;
     sha_init(&s);
@@ -740,7 +746,13 @@ static pid_t spawn(Action *a, Opts *o) {
             if (remote_lookup(a)) child_restore(a);
             Buf rr = {0}, lg = {0};
             int status = rs ? 1 : 2;
-            if (remote_get_record("r", a->key, &rr) == 0) {
+            if (remote_get_record("r", a->key, &rr)) {
+                /* no result at all: the worker refused the spec (another toolchain, a key it could not recompute)
+                   or never ran; the action runs here */
+                fprintf(stderr, "microbuild: %s: no remote result (exit %d); running it here\n", a->desc, rs);
+                goto local;
+            }
+            {
                 Dig ld;
                 char *lp2 = strstr(rr.p, "log ");
                 sscanf(rr.p, "status %d", &status);
@@ -751,6 +763,7 @@ static pid_t spawn(Action *a, Opts *o) {
             fflush(NULL);
             _exit(status ? status : 1);
         }
+    local:;
         pid_t cmd = fork();
         if (cmd == 0) {
             environ = env.v;

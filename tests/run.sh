@@ -156,10 +156,16 @@ cat > "$T/rx-exec" <<EOF2
 MICROBUILD_CACHE="$T/rx-worker" "$MB" exec-spec "\$1"
 EOF2
 chmod +x "$T/rx-exec"
-mbx() { MICROBUILD_ROOT="$T/rx" MICROBUILD_CACHE="$T/rx-client$1" MICROBUILD_REMOTE="sh $HERE/fakeremote.sh" FAKEREMOTE_DIR="$T/rx-remote" MICROBUILD_REMOTE_UPLOAD=1 MICROBUILD_EXEC="$T/rx-exec" "$MB" $2 > "$T/out" 2>&1; }
+mbx() { MICROBUILD_ROOT="$T/rx" MICROBUILD_CACHE="$T/rx-client$1" MICROBUILD_REMOTE="sh $HERE/fakeremote.sh" FAKEREMOTE_DIR="$T/rx-remote" MICROBUILD_REMOTE_UPLOAD=1 MICROBUILD_EXEC="${MICROBUILD_EXEC:-$T/rx-exec}" "$MB" $2 > "$T/out" 2>&1; }
 mbx 1 :g && grep -q mbexec build/g.txt && grep -q in1 build/g.txt && ok "remote_exec: ran on the worker, output fetched" || { bad "remote_exec"; cat "$T/out"; cat build/g.txt; }
 rm -rf build && mbx 2 :g && grep -q mbexec build/g.txt && grep -q "1 from the remote cache" "$T/out" && ok "remote_exec: then a plain remote hit" || { bad "remote_exec hit"; cat "$T/out"; }
 mbx 1 "test :bad"; grep -q remote-said-no "$T/out" && ! grep -q "passed" "$T/out" && ok "remote_exec: a failing remote test shows its log" || { bad "remote_exec failing test"; cat "$T/out"; }
+cat >> BUILD <<'EOF2'
+gen(name = "cwdkeyed", outs = ["c.txt"], cmd = ["sh", "-c", "pwd > $0", "build/c.txt", "-g"], remote_exec = True)
+gen(name = "noexec", outs = ["n.txt"], cmd = "pwd > $(OUT)", remote_exec = True)
+EOF2
+mbx 3 :cwdkeyed && ! grep -q mbexec build/c.txt && grep -q "running it here" "$T/out" && ok "remote_exec: a spec whose key the worker cannot recompute is refused, run here" || { bad "remote_exec refusal"; cat "$T/out"; }
+MICROBUILD_EXEC=false mbx 3 :noexec; grep -q "running it here" "$T/out" && [ -f build/n.txt ] && ! grep -q mbexec build/n.txt && ok "remote_exec: no worker, run here" || { bad "remote_exec no worker"; cat "$T/out"; }
 cd "$T/ws"
 
 [ $fails = 0 ] && echo "all passed" || echo "$fails failed"
