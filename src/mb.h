@@ -81,6 +81,7 @@ int remote_upload(void);
 int remote_get_record(const char *ns, Dig key, Buf *out);
 int remote_get_blob(Dig d);
 int remote_put_file(const char *path);
+int remote_flush(void);
 int remote_put_record(const char *ns, Dig key);
 
 /* lang.c: the build-file language */

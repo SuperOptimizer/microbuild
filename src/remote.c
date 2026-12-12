@@ -25,7 +25,9 @@ int remote_upload(void) {
 
 /* sh -c "REMOTE args" with stdout to out (or /dev/null), stderr to /dev/null; the exit status */
 static int run(const char *args, const char *out) {
-    char *cmd = fmt("%s %s", remote_cmd(), args);
+    char *cmd;
+    if (!strncmp(args, "COORD_CACHE_DEFER=1 ", 20)) cmd = fmt("COORD_CACHE_DEFER=1 %s%s", remote_cmd(), args + 20);
+    else cmd = fmt("%s %s", remote_cmd(), args);
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
@@ -108,11 +110,17 @@ int remote_put_record(const char *ns, Dig key) {
     int r = writefile_atomic(t, b.p, b.n, 0644);
     free(b.p);
     if (!r) {
-        char *a = fmt("put --key %s '%s'", rk, t);
+        /* (COORD_CACHE_DEFER: staged, not committed; remote_flush commits a build's records at once) */
+        char *a = fmt("COORD_CACHE_DEFER=1  put --key %s '%s'", rk, t);
         r = run(a, NULL);
         free(a);
     }
     unlink(t);
     free(t);
     return r;
+}
+/* the end of a build's uploads: one commit of everything staged (the remote's flush) */
+int remote_flush(void) {
+    if (!remote_upload()) return 0;
+    return run("flush", NULL);
 }

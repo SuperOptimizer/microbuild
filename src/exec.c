@@ -1098,6 +1098,7 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
             if (pid > 0) kids++;
         }
         while (kids > 0 && (wait(NULL) > 0 || errno == EINTR)) kids--;
+        remote_flush();
     }
     free(up);
     free(upns);
