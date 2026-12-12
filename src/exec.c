@@ -662,6 +662,29 @@ static int copy_file(const char *from, const char *to) {
 }
 static char *logpath(Action *a) { return fmt("%s/.mb/log/%d", getenv("MB_OUTDIR"), a->id); }
 
+/* in the action's process, after a remote hit: its outputs restored and its results written for the parent; exits */
+static void child_restore(Action *a) {
+    int r;
+    DRY = 0;
+    if (result_restore(a->key, a, &r) == 0) {
+        char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
+        res_from_record(a, rp);
+        if (a->outdirs.n) {
+            Buf rec = {0};
+            if (ac_get("a", a->key, &rec) == 0) {
+                char *t0 = !strncmp(rec.p, "t ", 2) ? rec.p : strstr(rec.p, "\nt ");
+                if (t0 && t0 != rec.p) t0++;
+                char *tp = fmt("%s.tree", a->log ? a->log : logpath(a));
+                if (t0) writefile_atomic(tp, t0, strlen(t0), 0644);
+                free(tp);
+            }
+            free(rec.p);
+        }
+        char *mk = fmt("%s.remote", a->log ? a->log : logpath(a));
+        writefile_atomic(mk, "", 0, 0644);
+        _exit(0);
+    }
+}
 static pid_t spawn(Action *a, Opts *o) {
     for (int i = 0; i < a->outputs.n; i++) {
         unlink(a->outputs.v[i]);
@@ -700,26 +723,33 @@ static pid_t spawn(Action *a, Opts *o) {
             close(nul);
         }
         extern char **environ;
-        if (remote_on() && !a->nocache && remote_lookup(a)) {
-            int r;
-            DRY = 0;
-            if (result_restore(a->key, a, &r) == 0) {
-                char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
-                res_from_record(a, rp);
-                if (a->outdirs.n) {
-                    Buf rec = {0};
-                    if (ac_get("a", a->key, &rec) == 0) {
-                        char *t0 = strstr(rec.p, "\nt ");
-                        char *tp = fmt("%s.tree", a->log ? a->log : logpath(a));
-                        if (t0) writefile_atomic(tp, t0 + 1, strlen(t0 + 1), 0644);
-                        free(tp);
-                    }
-                    free(rec.p);
-                }
-                char *mk = fmt("%s.remote", a->log ? a->log : logpath(a));
-                writefile_atomic(mk, "", 0, 0644);
-                _exit(0);
+        if (remote_on() && !a->nocache && remote_lookup(a)) child_restore(a);
+        /* remote_exec: the action run elsewhere ($MICROBUILD_EXEC KEY: a worker's microbuild exec-spec), its result
+           then a remote hit like any other; or the worker's log and exit status */
+        if (a->remote_exec && getenv("MICROBUILD_EXEC") && remote_on() && remote_upload() && !a->depfile && !a->nocache) {
+            char kh[65];
+            a->key = a->prekey;
+            dig_hex(a->key, kh);
+            if (rexec_spec(a, a->key)) {
+                fprintf(stderr, "microbuild: %s: cannot put its spec in the remote cache\n", a->desc);
+                _exit(2);
             }
+            char *c = fmt("%s %s", getenv("MICROBUILD_EXEC"), kh);
+            int rs = system(c);
+            free(c);
+            if (remote_lookup(a)) child_restore(a);
+            Buf rr = {0}, lg = {0};
+            int status = rs ? 1 : 2;
+            if (remote_get_record("r", a->key, &rr) == 0) {
+                Dig ld;
+                char *lp2 = strstr(rr.p, "log ");
+                sscanf(rr.p, "status %d", &status);
+                if (lp2 && hex_dig(lp2 + 4, &ld) == 0 && (cas_has(ld) || remote_get_blob(ld) == 0) && cas_get_buf(ld, &lg) == 0)
+                    fwrite(lg.p, 1, lg.n, stdout);
+            }
+            fprintf(stderr, "microbuild: %s ran remotely: exit %d\n", a->desc, status);
+            fflush(NULL);
+            _exit(status ? status : 1);
         }
         pid_t cmd = fork();
         if (cmd == 0) {

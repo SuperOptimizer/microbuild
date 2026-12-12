@@ -144,5 +144,23 @@ mbi :inst && [ -x "$T/dest/bin/a" ] && [ "$(cat "$T/dest/lib/x")" = L ] && [ "$(
 echo v2 > a.txt && mbi :inst && [ "$(cat "$T/dest/bin/a")" = v2 ] && ok "install: reinstalls what changed" || bad "install v2"
 cd "$T/ws"
 
+# remote_exec: a miss of both caches run by $MICROBUILD_EXEC (here: exec-spec under another cache, as on another
+# machine), its result then a remote hit; a failing remote test shows its log
+mkdir -p "$T/rx/sub" && cd "$T/rx" && git init -q . && echo in1 > sub/in.txt
+cat > BUILD <<'EOF2'
+gen(name = "g", srcs = ["sub/in.txt"], outs = ["g.txt"], cmd = "pwd > $(OUT); cat sub/in.txt >> $(OUT)", remote_exec = True)
+test(name = "bad", cmd = ["sh", "-c", "echo remote-said-no; exit 3"], remote_exec = True)
+EOF2
+cat > "$T/rx-exec" <<EOF2
+#!/bin/sh
+MICROBUILD_CACHE="$T/rx-worker" "$MB" exec-spec "\$1"
+EOF2
+chmod +x "$T/rx-exec"
+mbx() { MICROBUILD_ROOT="$T/rx" MICROBUILD_CACHE="$T/rx-client$1" MICROBUILD_REMOTE="sh $HERE/fakeremote.sh" FAKEREMOTE_DIR="$T/rx-remote" MICROBUILD_REMOTE_UPLOAD=1 MICROBUILD_EXEC="$T/rx-exec" "$MB" $2 > "$T/out" 2>&1; }
+mbx 1 :g && grep -q mbexec build/g.txt && grep -q in1 build/g.txt && ok "remote_exec: ran on the worker, output fetched" || { bad "remote_exec"; cat "$T/out"; cat build/g.txt; }
+rm -rf build && mbx 2 :g && grep -q mbexec build/g.txt && grep -q "1 from the remote cache" "$T/out" && ok "remote_exec: then a plain remote hit" || { bad "remote_exec hit"; cat "$T/out"; }
+mbx 1 "test :bad"; grep -q remote-said-no "$T/out" && ! grep -q "passed" "$T/out" && ok "remote_exec: a failing remote test shows its log" || { bad "remote_exec failing test"; cat "$T/out"; }
+cd "$T/ws"
+
 [ $fails = 0 ] && echo "all passed" || echo "$fails failed"
 [ $fails = 0 ]

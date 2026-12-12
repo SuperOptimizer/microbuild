@@ -364,6 +364,7 @@ static void rule_gen(Target *t) {
     }
     if (!a->outputs.n && !a->outdirs.n) terr(t, "outs or out_dirs is required");
     a->nocache = !attr_bool(t, "cache", 1);
+    a->remote_exec = attr_bool(t, "remote_exec", 0);
     a->desc = fmt("GEN %s:%s", t->pkg, t->name);
 }
 
@@ -405,6 +406,7 @@ static void rule_test(Target *t) {
         a->log = xstrdup(n);
         a->test = 1;
         a->nocache = !attr_bool(t, "cache", 1);
+        a->remote_exec = attr_bool(t, "remote_exec", 0);
         a->desc = shards > 1 ? fmt("TEST %s:%s (shard %d/%d)", t->pkg, t->name, s + 1, shards) : fmt("TEST %s:%s", t->pkg, t->name);
         free(log);
         free(lp);

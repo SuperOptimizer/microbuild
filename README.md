@@ -19,7 +19,14 @@ binary built by mcc. The design is in [docs/design.md](docs/design.md).
 - **Outputs:** they go to `build/<package>/...`, where make put them.
 - **Cache:** `$MICROBUILD_CACHE`, default `~/.cache/microbuild`. One cache serves every checkout and every process.
 - **Remote cache:** `MICROBUILD_REMOTE="coord cache"` (coordinator's HF-backed store; `tests/fakeremote.sh` is a stand-in).
-  It is read after a local miss. With `MICROBUILD_REMOTE_UPLOAD=1` (trusted builders only) outputs and records are uploaded.
+  It is read after a local miss. With `MICROBUILD_REMOTE_UPLOAD=1` (trusted builders only) outputs and records are uploaded:
+  records staged (`COORD_CACHE_DEFER=1`) and committed by one `flush` at the build's end.
+- **Remote execution:** a `gen` or `test` with `remote_exec = True` that misses both caches is run by
+  `$MICROBUILD_EXEC KEY` (a coordinator job running `microbuild exec-spec KEY` on another machine, e.g. a GPU test on a
+  pod). The action's spec (argv, declared env, inputs by digest, outputs) and its input blobs go to the remote cache; the
+  worker fetches them into a scratch directory, runs it, and puts its result under the same key, so the client gets an
+  ordinary, verified remote hit. A failing remote test prints the worker's log. Inputs outside the workspace (a
+  toolchain) must be on the worker with the same digest. Needs uploads on both sides.
 - **Environment:** actions see only PATH, HOME and TMPDIR plus what a rule declares in `env`. Declared variables enter the
   key, so an `MCC_*` knob changes the key instead of silently changing the output.
 

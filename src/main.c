@@ -105,6 +105,7 @@ static char *self_path(const char *argv0) {
 int main(int argc, char **argv) {
     mb_self = self_path(argv[0]);
     if (argc > 1 && !strcmp(argv[1], "oci")) return oci_main(argc - 2, argv + 2);
+    if (argc > 1 && !strcmp(argv[1], "exec-spec")) return exec_spec_main(argc - 2, argv + 2);
     if (argc > 1 && !strcmp(argv[1], "install-files")) return install_main(argc - 2, argv + 2);
     Opts o = {0};
     o.jobs = (int)sysconf(_SC_NPROCESSORS_ONLN);

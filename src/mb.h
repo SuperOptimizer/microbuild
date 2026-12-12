@@ -132,6 +132,7 @@ struct Action {
     Strs env;        /* NAME=value, in the key */
     Strs inputs;     /* workspace-relative or absolute */
     Strs outputs;    /* workspace-relative */
+    int remote_exec; /* run by $MICROBUILD_EXEC on a miss of both caches (rexec.c) */
     Strs outdirs;    /* directory outputs: the whole tree (gen's out_dirs) */
     char *depfile;   /* -MMD output to read discovered inputs from, or NULL */
     char *tool;      /* the toolchain path (argv[0] resolved): its identity enters the key */
@@ -161,6 +162,8 @@ Dig tool_identity(const char *tool);
 int lock_hash(const char *path, char hex[65]);
 int oci_main(int argc, char **argv);
 int install_main(int argc, char **argv);
+int exec_spec_main(int argc, char **argv);
+int rexec_spec(Action *a, Dig key);
 extern char *mb_self;
 Dig host_cpu_id(void);
 
