@@ -254,6 +254,14 @@ static Val *call(P *p, const char *fn) {
         if (pos->n > 1) return pos->a[1];
         perr(p, fmt("env(): %s is not set and has no default", pos->a[0]->s));
     }
+    if (!strcmp(fn, "abspath")) { /* make's $(abspath): a path from the workspace root made absolute, lexically */
+        if (!pos->n || pos->a[0]->t != V_STR) perr(p, "abspath() needs a string");
+        if (pos->a[0]->s[0] == '/') return v_str(path_norm(pos->a[0]->s));
+        char *j = path_join(w->root, pos->a[0]->s);
+        Val *v = v_str(path_norm(j));
+        free(j);
+        return v;
+    }
     if (!strcmp(fn, "dir")) { /* make's $(dir): "a/b/c" -> "a/b/", "c" -> "./" */
         if (!pos->n || pos->a[0]->t != V_STR) perr(p, "dir() needs a string");
         const char *sl = strrchr(pos->a[0]->s, '/');

@@ -242,6 +242,11 @@ static int prekey(Action *a, Dig *out, char **missing) {
         Dig d;
         int mode;
         if (file_digest(in.v[i], &d, &mode)) {
+            if (sfind(&tree_skip, in.v[i]) >= 0 && errno == ENOENT) { /* an out_dir its action did not make: absent */
+                sha_str(&s, in.v[i]);
+                sha_str(&s, "absent");
+                continue;
+            }
             if (missing && !*missing) *missing = xstrdup(in.v[i]);
             r = -1;
             continue;
@@ -855,7 +860,9 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
                 int jj = (j - a->inputs.n) / ndir, k = (j - a->inputs.n) % ndir;
                 const char *in = a->inputs.v[jj], *d = dirs.v[k];
                 size_t li = strlen(in), ld = strlen(d);
-                int under = (li > ld && !strncmp(in, d, ld) && in[ld] == '/') || (ld > li && !strncmp(in, d, li) && d[li] == '/') || !strcmp(in, d);
+                /* (holding one: only a source directory; another action's tree holds nested trees of later ones) */
+                int holds = ld > li && !strncmp(in, d, li) && d[li] == '/' && map_get(&m, in) < 0 && sfind(&dirs, in) < 0;
+                int under = (li > ld && !strncmp(in, d, ld) && in[ld] == '/') || holds || !strcmp(in, d);
                 p = under ? dirowner[k] : -1;
             }
             if (p < 0 || p == i) continue;
@@ -910,6 +917,7 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
                 fprintf(stderr, "microbuild: %s: the input %s is missing\n", a->desc, missing);
                 a->state = 4;
                 failed++;
+                nrun++; /* (counted as run and failed) */
                 if (!o->keep_going) stop = 1;
                 continue;
             }
@@ -1094,6 +1102,10 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
     free(up);
     free(upns);
     int notrun = g->n - done - failed;
+    if (notrun && !failed)
+        for (int i = 0; i < g->n; i++)
+            if (g->a[i]->state == 0) /* waiting with nothing failed: a cycle */
+                fprintf(stderr, "microbuild: %s waits on a dependency cycle\n", g->a[i]->desc ? g->a[i]->desc : g->a[i]->argv.v[0]);
     if (o->dry || (o->quiet && !failed && !notrun)) {
         free(ready);
         return 0;
