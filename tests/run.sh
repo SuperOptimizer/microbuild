@@ -68,5 +68,24 @@ MICROBUILD_CACHE="$T/c2" MICROBUILD_REMOTE="$FAKE" FAKEREMOTE_DIR="$T/remote" mb
 MICROBUILD_CACHE="$T/c2" mb && [ "$(ran)" = 0 ] && ok "remote: then local" || bad "remote then local ran $(ran)"
 rm -rf build "$T/c3" && MICROBUILD_CACHE="$T/c3" MICROBUILD_REMOTE="false" mb && [ "$(build/app)" = 42 ] && ok "remote: a failing remote is a miss" || bad "failing remote"
 
+# out_dirs: a script's whole tree, cached file by file, restored whole, an input to its consumers
+mkdir -p "$T/od" && cd "$T/od" && git init -q . 2>/dev/null; printf 'v1\n' > in.txt
+cat > BUILD <<'EOF2'
+gen(name = "tree", srcs = ["in.txt"], out_dirs = ["inst"], cmd = "mkdir -p $(OUT_DIR)/inst/bin $(OUT_DIR)/inst/lib && cp in.txt $(OUT_DIR)/inst/lib/a && printf '#!/bin/sh\\necho hi\\n' > $(OUT_DIR)/inst/bin/t && chmod +x $(OUT_DIR)/inst/bin/t && ln -s ../lib/a $(OUT_DIR)/inst/bin/l")
+gen(name = "use", srcs = [":tree"], outs = ["n.txt"], cmd = "cat build/inst/lib/a build/inst/bin/l > $(OUT)")
+filegroup(name = "default", srcs = [":use"])
+EOF2
+ODR="MICROBUILD_ROOT=$T/od"
+mbo() { MICROBUILD_ROOT="$T/od" "$MB" "$@" > "$T/out" 2>&1; }
+mbo && [ "$(cat build/n.txt)" = "v1
+v1" ] && [ -x build/inst/bin/t ] && [ -L build/inst/bin/l ] && ok "out_dirs: tree built, consumer ran after it" || { bad "out_dirs build"; cat "$T/out"; }
+mbo && [ "$(ran)" = 0 ] && ok "out_dirs: no-op" || bad "out_dirs no-op ran $(ran)"
+echo junk > build/inst/lib/x; rm build/inst/bin/t; mbo && [ "$(ran)" = 0 ] && [ -x build/inst/bin/t ] && [ ! -e build/inst/lib/x ] && ok "out_dirs: a damaged tree is restored whole" || { bad "out_dirs restore ran $(ran)"; ls -R build/inst; }
+rm -rf build && mbo && [ "$(ran)" = 0 ] && [ "$(cat build/n.txt)" = "v1
+v1" ] && ok "out_dirs: restored from the cache" || bad "out_dirs cache ran $(ran)"
+printf 'v2\n' > in.txt && mbo && [ "$(ran)" = 2 ] && grep -q v2 build/n.txt && ok "out_dirs: an input edit reruns the tree and its consumer" || bad "out_dirs edit ran $(ran)"
+printf 'v3\n' > in.txt && MICROBUILD_ROOT="$T/od" "$MB" -n > "$T/out" 2>&1; grep -q 'cp in.txt' "$T/out" && ! grep -q v3 build/inst/lib/a && ok "out_dirs: -n" || bad "out_dirs -n"
+cd "$T/ws"
+
 [ $fails = 0 ] && echo "all passed" || echo "$fails failed"
 [ $fails = 0 ]

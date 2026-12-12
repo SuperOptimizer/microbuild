@@ -215,6 +215,110 @@ static const char *abskey(const char *path, char *buf, size_t n) {
     return buf;
 }
 void store_chdir(void) { cwdlen = 0; }
+static int scmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+/* the sorted names of a directory (no . and ..) */
+static int listdir(const char *dir, Strs *out) {
+    DIR *dp = opendir(dir);
+    if (!dp) return -1;
+    struct dirent *e;
+    while ((e = readdir(dp)))
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) spush(out, e->d_name);
+    closedir(dp);
+    qsort(out->v, (size_t)out->n, sizeof *out->v, scmp);
+    return 0;
+}
+static void tree_walk(Sha *s, const char *root, const char *rel) {
+    char *dir = rel[0] ? path_join(root, rel) : xstrdup(root);
+    Strs names = {0};
+    listdir(dir, &names);
+    for (int i = 0; i < names.n; i++) {
+        char *r = rel[0] ? path_join(rel, names.v[i]) : xstrdup(names.v[i]);
+        char *a = path_join(root, r);
+        struct stat st;
+        if (lstat(a, &st) == 0) {
+            sha_str(s, r);
+            if (S_ISDIR(st.st_mode)) {
+                sha_str(s, "d");
+                tree_walk(s, root, r);
+            } else if (S_ISLNK(st.st_mode)) {
+                char l[4096];
+                ssize_t n = readlink(a, l, sizeof l - 1);
+                l[n < 0 ? 0 : n] = 0;
+                sha_str(s, "l");
+                sha_str(s, l);
+            } else {
+                Dig fd;
+                int mode = 0;
+                if (file_digest(a, &fd, &mode) == 0) {
+                    sha_str(s, mode & 0111 ? "x" : "f");
+                    sha_update(s, fd.b, 32);
+                }
+            }
+        }
+        free(a);
+        free(r);
+        free(names.v[i]);
+    }
+    free(names.v);
+    free(dir);
+}
+int tree_digest(const char *dir, Dig *d) {
+    Sha s;
+    sha_init(&s);
+    sha_str(&s, "tree");
+    tree_walk(&s, dir, "");
+    *d = sha_final(&s);
+    return 0;
+}
+/* rm -rf, never following links */
+int rmtree(const char *p) {
+    struct stat st;
+    if (lstat(p, &st)) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return unlink(p);
+    Strs names = {0};
+    listdir(p, &names);
+    for (int i = 0; i < names.n; i++) {
+        char *c = path_join(p, names.v[i]);
+        rmtree(c);
+        free(c);
+        free(names.v[i]);
+    }
+    free(names.v);
+    return rmdir(p);
+}
+/* a tree's record lines, every file stored in the content store: "e DIR", "f HEX MODE FILE", "l FILE\tTARGET" (full paths) */
+int tree_store(const char *dir, Buf *out) {
+    Strs names = {0};
+    if (listdir(dir, &names)) return -1;
+    bprintf(out, "e %s\n", dir);
+    int r = 0;
+    for (int i = 0; i < names.n; i++) {
+        char *c = path_join(dir, names.v[i]);
+        struct stat st;
+        if (lstat(c, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) r |= tree_store(c, out);
+            else if (S_ISLNK(st.st_mode)) {
+                char l[4096];
+                ssize_t n = readlink(c, l, sizeof l - 1);
+                l[n < 0 ? 0 : n] = 0;
+                bprintf(out, "l %s\t%s\n", c, l);
+            } else {
+                Buf b = {0};
+                Dig d;
+                char h[65];
+                if (readfile(c, &b) == 0 && cas_put_buf(b.p, b.n, &d) == 0) {
+                    dig_hex(d, h);
+                    bprintf(out, "f %s %o %s\n", h, (unsigned)(st.st_mode & 07777), c);
+                } else r = -1;
+                free(b.p);
+            }
+        }
+        free(c);
+        free(names.v[i]);
+    }
+    free(names.v);
+    return r;
+}
 int file_digest(const char *path, Dig *d, int *mode) {
     struct stat st;
     if (stat(path, &st)) return -1;
@@ -226,11 +330,7 @@ int file_digest(const char *path, Dig *d, int *mode) {
         *d = e->d;
         return 0;
     }
-    if (S_ISDIR(st.st_mode)) {
-        /* a directory as an input: its listing (names), not its contents */
-        *d = sha_buf("dir", 3);
-        return 0;
-    }
+    if (S_ISDIR(st.st_mode)) return tree_digest(path, d); /* a directory as an input: its whole tree */
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
     int r = hash_fd(fd, d);

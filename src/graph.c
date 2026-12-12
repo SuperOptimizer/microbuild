@@ -339,6 +339,19 @@ static void rule_gen(Target *t) {
         add_out(a, t, outs.v[i]);
         spush(&t->outs, outs.v[i]);
     }
+    /* out_dirs: directories the command writes whole (a script's install tree): removed before it runs, stored
+       file by file after, restored whole */
+    Strs od2 = {0};
+    attr_strs(t, "out_dirs", &od2);
+    for (int i = 0; i < od2.n; i++) {
+        char *d = outpath(t, od2.v[i]);
+        if (sfind(&outpaths, d) >= 0) terr(t, fmt("%s is the output of two actions", d));
+        spush(&outpaths, d);
+        spush(&a->outdirs, d);
+        spush(&t->outs, d);
+        free(d);
+    }
+    if (!a->outputs.n && !a->outdirs.n) terr(t, "outs or out_dirs is required");
     a->nocache = !attr_bool(t, "cache", 1);
     a->desc = fmt("GEN %s:%s", t->pkg, t->name);
 }

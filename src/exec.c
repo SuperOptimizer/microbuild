@@ -230,6 +230,8 @@ static int prekey(Action *a, Dig *out, char **missing) {
     for (int i = 0; i < a->env.n; i++) sha_str(&s, a->env.v[i]);
     sha_str(&s, "out");
     for (int i = 0; i < a->outputs.n; i++) sha_str(&s, a->outputs.v[i]);
+    sha_str(&s, "outdirs");
+    for (int i = 0; i < a->outdirs.n; i++) sha_str(&s, a->outdirs.v[i]);
     sha_str(&s, "in");
     Strs in = {0};
     for (int i = 0; i < a->inputs.n; i++)
@@ -313,60 +315,120 @@ static void man_write(Dig pre, Strs *deps, Manifest *old) {
 
 /* result: "o HEX MODE PATH" lines */
 static int DRY;
+/* a record's lines: "o HEX MODE PATH" files; for each out_dir "t DIR", then its "e DIR", "f HEX MODE FILE", "l FILE\tTARGET" */
+static int entry_fresh(const char *line) {
+    Dig d;
+    struct stat st;
+    if (line[0] == 'e') return stat(line + 2, &st) == 0 && S_ISDIR(st.st_mode);
+    if (line[0] == 'l') {
+        const char *tab = strchr(line, '\t');
+        if (!tab) return 0;
+        char *path = xstrndup(line + 2, (size_t)(tab - line - 2));
+        char l[4096];
+        ssize_t n = readlink(path, l, sizeof l - 1);
+        free(path);
+        return n >= 0 && (size_t)n == strlen(tab + 1) && !memcmp(l, tab + 1, (size_t)n);
+    }
+    const char *path = strchr(line + 67, ' ');
+    if (!path || hex_dig(line + 2, &d)) return 0;
+    unsigned mode = 0;
+    sscanf(line + 67, "%o", &mode);
+    if (!file_fresh(path + 1, d)) return 0;
+    if (stat(path + 1, &st) == 0 && (st.st_mode & 07777) != mode && !DRY) chmod(path + 1, mode);
+    return 1;
+}
+static int entry_make(const char *line) {
+    if (line[0] == 'e') return mkdirs(line + 2);
+    if (line[0] == 'l') {
+        const char *tab = strchr(line, '\t');
+        if (!tab) return -1;
+        char *path = xstrndup(line + 2, (size_t)(tab - line - 2));
+        mkdirs_for(path);
+        unlink(path);
+        int r = symlink(tab + 1, path);
+        free(path);
+        return r;
+    }
+    Dig d;
+    unsigned mode = 0;
+    const char *path = strchr(line + 67, ' ');
+    if (!path || hex_dig(line + 2, &d) || sscanf(line + 67, "%o", &mode) != 1) return -1;
+    mkdirs_for(path + 1);
+    return cas_get_file(d, path + 1, (int)mode);
+}
 static int result_restore(Dig key, Action *a, int *restored) {
     Buf b = {0};
     if (ac_get("a", key, &b)) return -1;
-    int ok = 0, n = 0;
-    *restored = 0;
+    Strs lines = {0};
     for (char *p = b.p; p && *p;) {
         char *e = strchr(p, '\n');
         if (!e) break;
-        *e = 0;
-        if (p[0] == 'o' && p[1] == ' ') {
+        spush_own(&lines, xstrndup(p, (size_t)(e - p)));
+        p = e + 1;
+    }
+    free(b.p);
+    int ok = 0, n = 0, nt = 0;
+    *restored = 0;
+    for (int i = 0; i < lines.n && !ok; i++) {
+        char *l = lines.v[i];
+        if (l[0] == 'o' && l[1] == ' ') {
             Dig d;
             unsigned mode = 0;
-            char *sp = strchr(p + 2, ' ');
+            char *sp = strchr(l + 2, ' ');
             char *path = sp ? strchr(sp + 1, ' ') : NULL;
-            if (!sp || !path || hex_dig(p + 2, &d) || sscanf(sp + 1, "%o", &mode) != 1) {
-                ok = -1;
-                break;
-            }
-            path++;
-            if (sfind(&a->outputs, path) < 0) {
+            if (!sp || !path || hex_dig(l + 2, &d) || sscanf(sp + 1, "%o", &mode) != 1 || sfind(&a->outputs, path + 1) < 0) {
                 ok = -1;
                 break;
             }
             n++;
             cache_touch_blob(d);
-            if (!file_fresh(path, d)) {
-                if (DRY) {
-                    if (!cas_has(d)) {
-                        ok = -1;
-                        break;
-                    }
-                    *restored = 1;
-                    p = e + 1;
-                    continue;
-                }
-                mkdirs_for(path);
-                if (cas_get_file(d, path, (int)mode)) {
-                    ok = -1;
-                    break;
-                }
+            if (entry_fresh(l)) continue;
+            if (DRY) {
+                if (!cas_has(d)) ok = -1;
                 *restored = 1;
-            } else if (!DRY) {
-                struct stat st;
-                if (stat(path, &st) == 0 && (st.st_mode & 07777) != mode) chmod(path, mode);
+                continue;
             }
+            if (entry_make(l)) ok = -1;
+            *restored = 1;
+        } else if (l[0] == 't' && l[1] == ' ') {
+            /* a tree: fresh when every entry is; else removed and made again whole */
+            if (sfind(&a->outdirs, l + 2) < 0) {
+                ok = -1;
+                break;
+            }
+            nt++;
+            int j = i + 1, fresh = 1;
+            for (; j < lines.n && lines.v[j][0] != 't' && lines.v[j][0] != 'o'; j++) {
+                if (lines.v[j][0] == 'f') {
+                    Dig d;
+                    if (hex_dig(lines.v[j] + 2, &d) == 0) cache_touch_blob(d);
+                }
+                if (fresh && !entry_fresh(lines.v[j])) fresh = 0;
+            }
+            if (!fresh) {
+                *restored = 1;
+                if (DRY) {
+                    for (int k = i + 1; k < j; k++) {
+                        Dig d;
+                        if (lines.v[k][0] == 'f' && (hex_dig(lines.v[k] + 2, &d) || !cas_has(d))) ok = -1;
+                    }
+                } else {
+                    rmtree(l + 2);
+                    for (int k = i + 1; k < j && !ok; k++)
+                        if (entry_make(lines.v[k])) ok = -1;
+                }
+            }
+            i = j - 1;
         }
-        p = e + 1;
     }
-    free(b.p);
-    if (!ok && n != a->outputs.n) ok = -1;
+    for (int i = 0; i < lines.n; i++) free(lines.v[i]);
+    free(lines.v);
+    if (!ok && (n != a->outputs.n || nt != a->outdirs.n)) ok = -1;
     if (!ok) cache_touch_ac("a", key);
     return ok;
 }
 static char *logpath(Action *a);
+static void trust_outputs(Action *a);
 /* the digests the action's process stored (spawn), else stored here */
 static int result_store(Dig key, Action *a) {
     Buf b = {0}, res = {0};
@@ -399,8 +461,31 @@ static int result_store(Dig key, Action *a) {
         bprintf(&b, "o %s %o %s\n", h, (unsigned)(st.st_mode & 07777), a->outputs.v[i]);
     }
     free(res.p);
+    /* the trees: as the action's process stored them (.tree), else stored here */
+    char *tp = fmt("%s.tree", a->log ? a->log : logpath(a));
+    Buf tr = {0};
+    int have_t = a->outdirs.n && readfile(tp, &tr) == 0;
+    unlink(tp);
+    free(tp);
+    if (have_t) bput(&b, tr.p, tr.n);
+    else
+        for (int i = 0; i < a->outdirs.n; i++) {
+            bprintf(&b, "t %s\n", a->outdirs.v[i]);
+            if (tree_store(a->outdirs.v[i], &b)) {
+                free(b.p);
+                free(tr.p);
+                return -1;
+            }
+        }
+    free(tr.p);
     int r = ac_put("a", key, b.p, b.n);
     free(b.p);
+    if (!r && a->outdirs.n) {
+        Dig k = a->key;
+        a->key = key;
+        trust_outputs(a);
+        a->key = k;
+    }
     return r;
 }
 
@@ -440,7 +525,7 @@ static void trust_outputs(Action *a) {
         if (!e) break;
         *e = 0;
         Dig d;
-        char *path = p[0] == 'o' && strlen(p) > 68 ? strchr(p + 67, ' ') : NULL;
+        char *path = (p[0] == 'o' || p[0] == 'f') && strlen(p) > 68 ? strchr(p + 67, ' ') : NULL;
         if (path && hex_dig(p + 2, &d) == 0) statcache_put(path + 1, d);
         p = e + 1;
     }
@@ -476,7 +561,7 @@ static int fetch_blobs(Dig key) {
         char *e = strchr(p, '\n');
         if (!e) break;
         Dig d;
-        if (p[0] == 'o' && hex_dig(p + 2, &d) == 0 && !cas_has(d)) r = remote_get_blob(d);
+        if ((p[0] == 'o' || p[0] == 'f') && hex_dig(p + 2, &d) == 0 && !cas_has(d)) r = remote_get_blob(d);
         p = e + 1;
     }
     free(b.p);
@@ -575,6 +660,10 @@ static pid_t spawn(Action *a, Opts *o) {
         unlink(a->outputs.v[i]);
         mkdirs_for(a->outputs.v[i]);
     }
+    for (int i = 0; i < a->outdirs.n; i++) {
+        rmtree(a->outdirs.v[i]);
+        mkdirs_for(a->outdirs.v[i]);
+    }
     char *lp = a->test ? xstrdup(a->outputs.v[0]) : logpath(a);
     mkdirs_for(lp);
     if (o->verbose) {
@@ -610,6 +699,16 @@ static pid_t spawn(Action *a, Opts *o) {
             if (result_restore(a->key, a, &r) == 0) {
                 char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
                 res_from_record(a, rp);
+                if (a->outdirs.n) {
+                    Buf rec = {0};
+                    if (ac_get("a", a->key, &rec) == 0) {
+                        char *t0 = strstr(rec.p, "\nt ");
+                        char *tp = fmt("%s.tree", a->log ? a->log : logpath(a));
+                        if (t0) writefile_atomic(tp, t0 + 1, strlen(t0 + 1), 0644);
+                        free(tp);
+                    }
+                    free(rec.p);
+                }
                 char *mk = fmt("%s.remote", a->log ? a->log : logpath(a));
                 writefile_atomic(mk, "", 0, 0644);
                 _exit(0);
@@ -651,6 +750,28 @@ static pid_t spawn(Action *a, Opts *o) {
             char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
             if (ok) writefile_atomic(rp, res.p, res.n, 0644);
             for (int i = 0; ok && remote_upload() && i < a->outputs.n; i++) remote_put_file(a->outputs.v[i]);
+            if (ok && a->outdirs.n) {
+                Buf tr = {0};
+                for (int i = 0; ok && i < a->outdirs.n; i++) {
+                    bprintf(&tr, "t %s\n", a->outdirs.v[i]);
+                    ok = tree_store(a->outdirs.v[i], &tr) == 0;
+                }
+                char *tp = fmt("%s.tree", a->log ? a->log : logpath(a));
+                if (ok) writefile_atomic(tp, tr.p ? tr.p : "", tr.n, 0644);
+                if (ok && remote_upload())
+                    for (char *q = tr.p; q && *q;) {
+                        char *e = strchr(q, '\n');
+                        if (!e) break;
+                        if (q[0] == 'f' && e - q > 68) {
+                            char *path = xstrndup(strchr(q + 67, ' ') + 1, (size_t)(e - strchr(q + 67, ' ') - 1));
+                            remote_put_file(path);
+                            free(path);
+                        }
+                        q = e + 1;
+                    }
+                free(tp);
+                free(tr.p);
+            }
         }
         _exit(WEXITSTATUS(st));
     }
@@ -713,10 +834,27 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
     m.v = calloc(m.cap, sizeof *m.v);
     for (int i = 0; i < g->n; i++)
         for (int j = 0; j < g->a[i]->outputs.n; j++) map_put(&m, g->a[i]->outputs.v[j], i);
+    /* out_dirs: an input inside one, or holding one, depends on its action */
+    int *dirowner = NULL, ndir = 0;
+    Strs dirs = {0};
+    for (int i = 0; i < g->n; i++)
+        for (int j = 0; j < g->a[i]->outdirs.n; j++) {
+            spush(&dirs, g->a[i]->outdirs.v[j]);
+            dirowner = xrealloc(dirowner, (size_t)(ndir + 1) * sizeof *dirowner);
+            dirowner[ndir++] = i;
+        }
     for (int i = 0; i < g->n; i++) {
         Action *a = g->a[i];
-        for (int j = 0; j < a->inputs.n; j++) {
-            int p = map_get(&m, a->inputs.v[j]);
+        for (int j = 0; j < a->inputs.n + ndir * a->inputs.n; j++) {
+            int p;
+            if (j < a->inputs.n) p = map_get(&m, a->inputs.v[j]);
+            else {
+                int jj = (j - a->inputs.n) / ndir, k = (j - a->inputs.n) % ndir;
+                const char *in = a->inputs.v[jj], *d = dirs.v[k];
+                size_t li = strlen(in), ld = strlen(d);
+                int under = (li > ld && !strncmp(in, d, ld) && in[ld] == '/') || (ld > li && !strncmp(in, d, li) && d[li] == '/') || !strcmp(in, d);
+                p = under ? dirowner[k] : -1;
+            }
             if (p < 0 || p == i) continue;
             Action *pa = g->a[p];
             int dup = 0;
@@ -868,6 +1006,11 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
         }
         free(lp);
         if (ok) {
+            for (int i = 0; i < a->outdirs.n && ok; i++)
+                if (access(a->outdirs.v[i], F_OK)) {
+                    fprintf(stderr, "microbuild: %s did not write %s/\n", a->desc, a->outdirs.v[i]);
+                    ok = 0;
+                }
             for (int i = 0; i < a->outputs.n && ok; i++)
                 if (access(a->outputs.v[i], F_OK)) {
                     fprintf(stderr, "microbuild: %s did not write %s\n", a->desc, a->outputs.v[i]);

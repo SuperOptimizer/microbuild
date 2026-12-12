@@ -57,7 +57,10 @@ void store_open(const char *cache_dir);
 void store_close(void);
 int file_digest(const char *path, Dig *d, int *mode); /* through the stat cache; -1 missing */
 int file_fresh(const char *path, Dig want);           /* the file is there with that digest (stat-cache only when possible) */
-void statcache_put(const char *path, Dig d);         /* after we wrote the file ourselves */
+void statcache_put(const char *path, Dig d);
+int tree_digest(const char *dir, Dig *d);
+int rmtree(const char *path);
+int tree_store(const char *dir, Buf *out);         /* after we wrote the file ourselves */
 int cas_put_file(const char *path, Dig *d);           /* store the file, gives its digest */
 int cas_has(Dig d);
 int cas_get_file(Dig d, const char *path, int mode); /* write the blob to path (atomic) */
@@ -127,6 +130,7 @@ struct Action {
     Strs env;        /* NAME=value, in the key */
     Strs inputs;     /* workspace-relative or absolute */
     Strs outputs;    /* workspace-relative */
+    Strs outdirs;    /* directory outputs: the whole tree (gen's out_dirs) */
     char *depfile;   /* -MMD output to read discovered inputs from, or NULL */
     char *tool;      /* the toolchain path (argv[0] resolved): its identity enters the key */
     int shell;       /* argv is {"sh","-c",cmd} */
