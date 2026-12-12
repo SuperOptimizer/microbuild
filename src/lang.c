@@ -2,12 +2,13 @@
      file  := stmt*
      stmt  := NAME '=' expr | expr
      expr  := sum ['if' sum 'else' expr]
-     sum   := term (('+' | '%') term)*
+     sum   := post (('+' | '%') post)*;  post := term ('[' i ']' | '[' [i] ':' [i] ']')*
      term  := STR | INT | NAME | NAME '(' args ')' | '[' exprs ']' | '{' (expr ':' expr),* '}' | '(' expr ')'
    Built-ins: glob(include, exclude=[]), select({platform: value, "default": value}), env(NAME, default),
    dir(path) (make's $(dir)), exists(path), words(string), workspace(out="build"), and the rules (each a call with keyword arguments, `name` among them). */
 #include "mb.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -388,15 +389,64 @@ static Val *expr(P *p) {
     }
     return v;
 }
-static Val *sum(P *p) {
+/* postfix := term ('[' INT ']' | '[' [INT] ':' [INT] ']')*: indexing and slicing of lists and strings */
+static Val *postfix(P *p) {
     Val *v = term(p);
+    while (is(p, "[")) {
+        next(p);
+        long long a = 0, b = LLONG_MAX;
+        int slice = 0, has_a = 0;
+        if (p->tok == T_INT) {
+            a = p->ival;
+            has_a = 1;
+            next(p);
+        }
+        if (is(p, ":")) {
+            slice = 1;
+            next(p);
+            if (p->tok == T_INT) {
+                b = p->ival;
+                next(p);
+            }
+        }
+        expect(p, "]");
+        if (!slice && !has_a) perr(p, "an index is needed");
+        long long n = v->t == V_LIST ? v->n : v->t == V_STR ? (long long)strlen(v->s) : -1;
+        if (n < 0) perr(p, "only lists and strings can be indexed");
+        if (a < 0) a += n;
+        if (b < 0) b += n;
+        if (b > n) b = n;
+        if (a < 0) a = 0;
+        if (!slice) {
+            if (a >= n) perr(p, "index out of range");
+            if (v->t == V_LIST) v = v->a[a];
+            else {
+                char c[2] = {v->s[a], 0};
+                v = v_str(c);
+            }
+            continue;
+        }
+        if (v->t == V_LIST) {
+            Val *l = v_list();
+            for (long long i = a; i < b; i++) v_push(l, v->a[i]);
+            v = l;
+        } else {
+            Val *x = v_new(V_STR);
+            x->s = a < b ? xstrndup(v->s + a, (size_t)(b - a)) : xstrdup("");
+            v = x;
+        }
+    }
+    return v;
+}
+static Val *sum(P *p) {
+    Val *v = postfix(p);
     for (;;) {
         if (is(p, "+")) {
             next(p);
-            v = add(p, v, term(p));
+            v = add(p, v, postfix(p));
         } else if (is(p, "%")) {
             next(p);
-            v = modulo(p, v, term(p));
+            v = modulo(p, v, postfix(p));
         } else return v;
     }
 }
