@@ -1,0 +1,50 @@
+#!/bin/sh
+# microbuild's tests: a small workspace built in a temporary directory. usage: tests/run.sh path/to/microbuild [cc]
+set -u
+MB=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+CC=${2:-${MCC:-cc}}
+T=$(mktemp -d "${TMPDIR:-/tmp}/mbtest.XXXXXX")
+trap 'rm -rf "$T"' EXIT
+export MICROBUILD_ROOT="$T/ws" MICROBUILD_CACHE="$T/cache"
+unset MICROBUILD_JOBS MICROBUILD_NICE
+fails=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; fails=$((fails + 1)); }
+mb() { "$MB" "$@" > "$T/out" 2>&1; }
+ran() { grep -o '[0-9]* run' "$T/out" | cut -d' ' -f1; }
+
+mkdir -p "$T/ws/src" "$T/ws/sub"
+cd "$T/ws"
+printf 'int f(void);\n' > src/f.h
+printf '#include "f.h"\nint f(void) { return 41; }\n' > src/f.c
+printf '#include <stdio.h>\n#include "f.h"\nint main(void) { printf("%%d\\n", f() + 1); return 0; }\n' > src/main.c
+printf 'skip\n' > src/.hidden.c
+case $(basename "$CC") in mcc*) AR='["$cc", "ar", "$out", "$objs"]' ;; *) AR='["ar", "rcD", "$out", "$objs"]' ;; esac
+cat > BUILD <<EOF
+CC = "$CC"
+c_library(name = "f", cc = CC, srcs = glob(["src/*.c"], exclude = ["src/main.c"]), copts = ["-O2", "-MMD"], ar = $AR)
+c_binary(name = "app", cc = CC, srcs = ["src/main.c"], deps = [":f"], copts = ["-O2", "-MMD"])
+gen(name = "abc", outs = ["abc.txt"], cmd = "printf abc > \$(OUT)")
+gen(name = "envcheck", outs = ["env.txt"], cmd = "echo \"[\${MB_SECRET:-}][\$X]\" > \$(OUT)", env = {"X": "1"})
+test(name = "t", cmd = [":app"])
+filegroup(name = "default", srcs = [":app", ":abc", ":envcheck"])
+EOF
+
+mb && [ "$(build/app)" = 42 ] && ok "build" || { bad "build"; cat "$T/out"; }
+[ -f "$T/cache/cas/ba/7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.zst" ] && ok "sha256 (the CAS name of abc)" || bad "sha256"
+[ ! -f build/src/.hidden.o ] && ok "glob skips dotfiles" || bad "glob skips dotfiles"
+MB_SECRET=x mb && [ "$(cat build/env.txt)" = "[][1]" ] && ok "clean env plus declared env" || bad "env: $(cat build/env.txt)"
+mb && [ "$(ran)" = 0 ] && ok "no-op" || bad "no-op ran $(ran)"
+touch src/f.c src/f.h && mb && [ "$(ran)" = 0 ] && ok "touch: content unchanged, nothing runs" || bad "touch ran $(ran)"
+printf 'int f(void); /* x */\n' > src/f.h && mb && [ "$(ran)" = 2 ] && ok "a header edit reruns its includers; ar and link stay cached (same objects)" || bad "header edit ran $(ran)"
+printf 'int f(void);\n' > src/f.h && mb && [ "$(ran)" = 0 ] && ok "revert: from the cache" || bad "revert ran $(ran)"
+cp build/app "$T/app1" && rm -rf build && mb && cmp -s build/app "$T/app1" && [ "$(ran)" = 0 ] && ok "warm: outputs restored byte-identical" || bad "warm"
+printf 'garbage' > build/app && mb && cmp -s build/app "$T/app1" && ok "a damaged output is restored" || bad "damaged output"
+mb test :t && grep -q passed "$T/out" && ok "test passes" || bad "test"
+mb test :t && grep -q "passed (cached)" "$T/out" && ok "a passing test is cached" || bad "test cache"
+printf 'int f(void) { return syntax error; }\n' > src/f.c && ! mb && [ ! -f build/src/f.o ] && ok "a failed compile leaves no output" || bad "failure"
+printf '#include "f.h"\nint f(void) { return 41; }\n' > src/f.c && mb && [ "$(ran)" = 0 ] && ok "fixed: from the cache" || bad "after fix ran $(ran)"
+"$MB" query --actions :app | grep -q -- "-c src/main.c -o build/src/main.o" && ok "query --actions" || bad "query"
+
+[ $fails = 0 ] && echo "all passed" || echo "$fails failed"
+[ $fails = 0 ]

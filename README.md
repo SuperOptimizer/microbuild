@@ -1,0 +1,61 @@
+# microbuild
+
+The build tool of our projects (microc, nwc, mega, sassy, microlibc, nvrm, microcuda, microrootfs). It builds from declarative
+`BUILD` files. Actions are content-addressed and cached in a zstd store shared across checkouts. It is a single static C23
+binary built by mcc. The design is in [docs/design.md](docs/design.md).
+
+    make MCC=~/.local/mcc-<rev>/mcc       # the bootstrap: build/microbuild
+    microbuild                            # the root BUILD's `default` target (else all of its non-test targets)
+    microbuild :examples //sub:lib        # targets
+    microbuild test [:quick]              # tests (default: every test of the root BUILD)
+    microbuild query [--outputs|--actions] [TARGET...]
+    options: -j N (MICROBUILD_JOBS), -k, -v (print commands), --nice N (MICROBUILD_NICE), --platform P, -C DIR
+
+- **Workspace:** the top of the git checkout, or `$MICROBUILD_ROOT`. Every action runs there, with relative paths, as make does.
+- **Outputs:** they go to `build/<package>/...`, where make put them.
+- **Cache:** `$MICROBUILD_CACHE`, default `~/.cache/microbuild`. One cache serves every checkout and every process.
+- **Environment:** actions see only PATH, HOME and TMPDIR plus what a rule declares in `env`. Declared variables enter the
+  key, so an `MCC_*` knob changes the key instead of silently changing the output.
+
+## BUILD files
+A subset of Starlark with no loops and no functions of your own:
+- **Statements:** `NAME = expr` and rule calls.
+- **Values:** strings, ints, `True`/`False`/`None`, lists and dicts. `+` concatenates; `"%s-%d" % [a, b]` formats; `a if c else b`.
+- **Built-ins:**
+  - `glob([patterns], exclude=[...])`: `*` and `?` match within a segment, `**` matches any depth. Each pattern's matches are
+    sorted and appended in pattern order, like make's `$(wildcard)`.
+  - `select({"linux-x64": v, "default": w})`: picks on the target platform (`--platform`; the default is the host:
+    `linux-x64`, `linux-arm64`, `darwin-arm64`).
+  - `env("NAME", default)`, `dir(path)` (make's `$(dir)`) and `exists(path)`.
+- **Labels:** `:name` in the same BUILD, `//dir:name` in another. Source paths are relative to the BUILD file's directory.
+
+### Rules
+The C rules expand command templates so they reproduce a Makefile's command lines exactly (and so its bytes).
+Template words: `$cc $copts $src $srcs $out $objs $libs $linkopts`; any other word is taken literally.
+
+| rule | attributes |
+|---|---|
+| `objects` | `cc` (a path: its install directory is the toolchain; or a label: a compiler built here), `srcs`, `copts`, `per_src_copts` ({src: [flags appended]}), `inputs` (extra inputs of every compile), `per_src_inputs` ({src: [files]}: `#embed`s and the like), `obj_dir`, `flat` (objects by basename), `compile` (default `["$cc","$copts","-c","$src","-o","$out"]`), `compile_s` (for `.s`; default `["$cc","as","-o","$out","$src"]`). Objects go to `build/<pkg>/<obj_dir>/<src>.o`. `-MMD` in the flags: the `.d` is an output and its headers become inputs. |
+| `c_library` | as `objects`, plus `out` (default `lib<name>.a`) and `ar` (default `["$cc","ar","$out","$objs"]`) |
+| `c_binary` | as `objects`, plus `out` (default the name), `objs` (labels whose objects are linked), `deps` (labels whose outputs, e.g. archives, are `$libs`), `linkopts`, `link` (default `["$cc","$copts","-o","$out","$objs","$libs","$linkopts"]`), `onestep = True` (compile and link in one command: `$srcs` in place of `$objs`) |
+| `c_binaries` | one `onestep` `c_binary` per source: `build/<pkg>/<out_dir>/<src without .c>` |
+| `gen` | `cmd` (a list: argv; or a string: `/bin/sh -c`, with `$(SRCS) $(OUTS) $(OUT) $(OUT_DIR)`), `srcs`, `outs`, `tools`, `env`, `cache` |
+| `test` | `cmd` (argv; a label is replaced by its outputs), `data`, `env`, `shards` (N actions with `MB_SHARD`, `MB_SHARDS`), `cache` (default True: a passing test with the same key does not rerun). Logs: `build/.mb/test/...` |
+| `copy` | `srcs` to `build/<pkg>/<out_dir>/` |
+| `filegroup` / `alias` | `srcs` / `actual` |
+
+### Example
+A library, tools and tests (sassy's shape):
+
+    CC = env("CC", "cc")
+    CFLAGS = ["-std=c89", "-pedantic", "-Wall", "-Wextra", "-Werror", "-O2"]
+    c_library(name = "sass", cc = CC, srcs = glob(["sass.c", "sasstab*.c", "cubin.c"]), copts = CFLAGS)
+    c_binary(name = "pxtool", cc = CC, srcs = ["pxtool.c"], deps = [":sass"], copts = CFLAGS)
+    c_binary(name = "pxdiff", cc = CC, srcs = ["pxdiff.c"], deps = [":sass"], copts = CFLAGS, linkopts = ["-ldl"])
+    test(name = "px", cmd = ["sh", "tests/run.sh", ":pxtool"], data = glob(["tests/*.sh"]))
+
+Make keeps working during a migration as a thin shim over `microbuild`.
+
+## Public repository
+Run `git config core.hooksPath hooks`: the hooks scan every commit for secrets and site specifics (`tools/secretscan.py`,
+with the site's own patterns in the gitignored `.secret-patterns`).

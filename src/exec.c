@@ -1,0 +1,702 @@
+/* The executor: keys, cache lookups, running actions -j at a time, storing results.
+   An action's key: SHA-256 over the format, the toolchain's identity, the host CPU (when -march=native), the cwd (when
+   -g puts it into the output), argv, env, and its inputs' (path, digest), sorted; then, for a compile, the headers it
+   read last time (a manifest per pre-key, as ccache does). */
+#include "mb.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <dirent.h>
+#include <unistd.h>
+
+/* ---- identities ---- */
+static Strs tool_names;
+static Dig *tool_digs;
+static Strs tool_roots; /* directories whose headers the toolchain identity covers */
+
+static char *which(const char *t) {
+    if (strchr(t, '/')) return xstrdup(t);
+    const char *path = getenv("PATH");
+    if (!path) path = "/usr/bin:/bin";
+    char *p = xstrdup(path);
+    for (char *s = strtok(p, ":"); s; s = strtok(NULL, ":")) {
+        char *c = path_join(s, t);
+        if (access(c, X_OK) == 0) {
+            free(p);
+            return c;
+        }
+        free(c);
+    }
+    free(p);
+    return xstrdup(t);
+}
+static int scmp(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+static void tree_hash(Sha *s, const char *root, const char *rel) {
+    char *d = path_join(root, rel);
+    DIR *dp = opendir(d);
+    if (!dp) {
+        free(d);
+        return;
+    }
+    Strs names = {0};
+    struct dirent *e;
+    while ((e = readdir(dp)))
+        if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) spush(&names, e->d_name);
+    closedir(dp);
+    qsort(names.v, (size_t)names.n, sizeof *names.v, scmp);
+    for (int i = 0; i < names.n; i++) {
+        char *r = path_join(rel, names.v[i]);
+        char *a = path_join(root, r);
+        struct stat st;
+        if (lstat(a, &st) == 0) {
+            sha_str(s, r);
+            if (S_ISDIR(st.st_mode)) {
+                sha_str(s, "d");
+                tree_hash(s, root, r);
+            } else if (S_ISLNK(st.st_mode)) {
+                char l[PATH_MAX];
+                ssize_t n = readlink(a, l, sizeof l - 1);
+                l[n < 0 ? 0 : n] = 0;
+                sha_str(s, "l");
+                sha_str(s, l);
+            } else {
+                Dig fd;
+                int mode = 0;
+                if (file_digest(a, &fd, &mode) == 0) {
+                    sha_str(s, mode & 0111 ? "x" : "f");
+                    sha_update(s, fd.b, 32);
+                }
+            }
+        }
+        free(a);
+        free(r);
+        free(names.v[i]);
+    }
+    free(names.v);
+    free(d);
+}
+static void run_capture(const char *cmd, Sha *s) {
+    FILE *f = popen(cmd, "r");
+    if (!f) return;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) sha_update(s, buf, n);
+    pclose(f);
+}
+/* a toolchain: an install directory (one with VERSION beside the compiler) is identified by its whole tree; a host compiler
+   (cc) by its binary, the programs it runs (cc1, as, ld) and --version */
+Dig tool_identity(const char *tool) {
+    int i = sfind(&tool_names, tool);
+    if (i >= 0) return tool_digs[i];
+    char *w = which(tool);
+    char rp[PATH_MAX];
+    if (!realpath(w, rp)) die("the tool %s is not there", tool);
+    Sha s;
+    sha_init(&s);
+    sha_str(&s, "tool");
+    char *dir = path_dir(rp), *ver = path_join(dir, "VERSION");
+    if (access(ver, F_OK) == 0) {
+        sha_str(&s, "tree");
+        tree_hash(&s, dir, "");
+        spush(&tool_roots, dir);
+        char *wd = path_dir(w);
+        if (*wd && strcmp(wd, dir)) {
+            char *r = path_norm(wd);
+            spush_own(&tool_roots, fmt("%s/", r));
+            free(r);
+        }
+        free(wd);
+        char *d2 = fmt("%s/", dir);
+        spush_own(&tool_roots, d2);
+    } else {
+        Dig d;
+        file_digest(rp, &d, NULL);
+        sha_update(&s, d.b, 32);
+        const char *b = strrchr(rp, '/') + 1;
+        if (strstr(b, "cc") || strstr(b, "clang")) {
+            /* cached by the binary's digest: these run the compiler */
+            char h[65];
+            dig_hex(d, h);
+            Dig key = sha_buf(h, 64);
+            Buf rec = {0};
+            if (ac_get("t", key, &rec) == 0 && rec.n == 32) sha_update(&s, rec.p, 32);
+            else {
+                Sha t;
+                sha_init(&t);
+                const char *progs[] = {"cc1", "as", "ld", "collect2", NULL};
+                for (int k = 0; progs[k]; k++) {
+                    char *c = fmt("'%s' -print-prog-name=%s 2>/dev/null", rp, progs[k]);
+                    FILE *f = popen(c, "r");
+                    char line[PATH_MAX] = {0};
+                    if (f) {
+                        if (fgets(line, sizeof line, f)) line[strcspn(line, "\n")] = 0;
+                        pclose(f);
+                    }
+                    char *pw = which(line);
+                    Dig pd;
+                    if (*line && file_digest(pw, &pd, NULL) == 0) sha_update(&t, pd.b, 32);
+                    free(pw);
+                    free(c);
+                }
+                char *c = fmt("'%s' --version 2>&1", rp);
+                run_capture(c, &t);
+                free(c);
+                Dig td = sha_final(&t);
+                ac_put("t", key, td.b, 32);
+                sha_update(&s, td.b, 32);
+            }
+            free(rec.p);
+        }
+    }
+    free(ver);
+    free(dir);
+    free(w);
+    Dig r = sha_final(&s);
+    spush(&tool_names, tool);
+    tool_digs = xrealloc(tool_digs, (size_t)tool_names.n * sizeof *tool_digs);
+    tool_digs[tool_names.n - 1] = r;
+    return r;
+}
+static int under_tool(const char *p) {
+    for (int i = 0; i < tool_roots.n; i++)
+        if (ends_with(tool_roots.v[i], "/") && starts_with(p, tool_roots.v[i])) return 1;
+    return 0;
+}
+Dig host_cpu_id(void) {
+    static int done;
+    static Dig d;
+    if (done) return d;
+    done = 1;
+    Buf b = {0};
+    Sha s;
+    sha_init(&s);
+    sha_str(&s, "cpu");
+    if (readfile("/proc/cpuinfo", &b) == 0) {
+        /* the first CPU's model and flags */
+        const char *keys[] = {"vendor_id", "model name", "flags", "Features", "CPU implementer", "CPU part", NULL};
+        for (int k = 0; keys[k]; k++) {
+            const char *l = strstr(b.p, keys[k]);
+            if (!l) continue;
+            const char *e = strchr(l, '\n');
+            sha_update(&s, l, e ? (size_t)(e - l) : strlen(l));
+        }
+    }
+    free(b.p);
+    d = sha_final(&s);
+    return d;
+}
+
+/* ---- keys ---- */
+static const char *ROOT;
+/* -g writes the compile directory into the output, unless a prefix map rewrites the workspace root away */
+static int needs_cwd(Action *a) {
+    int g = 0;
+    for (int i = 0; i < a->argv.n; i++) {
+        const char *x = a->argv.v[i];
+        if (starts_with(x, "-g") && strcmp(x, "-g0")) g = 1;
+        const char *m = starts_with(x, "-ffile-prefix-map=") ? x + 18 : starts_with(x, "-fdebug-prefix-map=") ? x + 19 : NULL;
+        size_t rl = strlen(ROOT);
+        if (m && !strncmp(m, ROOT, rl) && m[rl] == '=') return 0;
+    }
+    return g;
+}
+static int needs_cpu(Action *a) {
+    for (int i = 0; i < a->argv.n; i++)
+        if (strstr(a->argv.v[i], "=native")) return 1;
+    return 0;
+}
+static int prekey(Action *a, Dig *out, char **missing) {
+    Sha s;
+    sha_init(&s);
+    sha_str(&s, MB_FORMAT);
+    if (a->tool) {
+        Dig t = tool_identity(a->tool);
+        sha_update(&s, t.b, 32);
+    }
+    if (needs_cpu(a)) {
+        Dig c = host_cpu_id();
+        sha_update(&s, c.b, 32);
+    }
+    if (needs_cwd(a)) sha_str(&s, ROOT);
+    sha_str(&s, "argv");
+    for (int i = 0; i < a->argv.n; i++) sha_str(&s, a->argv.v[i]);
+    sha_str(&s, "env");
+    for (int i = 0; i < a->env.n; i++) sha_str(&s, a->env.v[i]);
+    sha_str(&s, "out");
+    for (int i = 0; i < a->outputs.n; i++) sha_str(&s, a->outputs.v[i]);
+    sha_str(&s, "in");
+    Strs in = {0};
+    for (int i = 0; i < a->inputs.n; i++)
+        if (sfind(&in, a->inputs.v[i]) < 0) spush(&in, a->inputs.v[i]);
+    qsort(in.v, (size_t)in.n, sizeof *in.v, scmp);
+    int r = 0;
+    for (int i = 0; i < in.n; i++) {
+        Dig d;
+        int mode;
+        if (file_digest(in.v[i], &d, &mode)) {
+            if (missing && !*missing) *missing = xstrdup(in.v[i]);
+            r = -1;
+            continue;
+        }
+        sha_str(&s, in.v[i]);
+        sha_update(&s, d.b, 32);
+        sha_str(&s, mode & 0111 ? "x" : "f");
+    }
+    for (int i = 0; i < in.n; i++) free(in.v[i]);
+    free(in.v);
+    *out = sha_final(&s);
+    return r;
+}
+/* the full key from a pre-key and a list of discovered inputs; -1 when one of them is gone */
+static int fullkey(Dig pre, Strs *deps, Dig *out) {
+    Sha s;
+    sha_init(&s);
+    sha_update(&s, pre.b, 32);
+    for (int i = 0; i < deps->n; i++) {
+        Dig d;
+        if (file_digest(deps->v[i], &d, NULL)) return -1;
+        sha_str(&s, deps->v[i]);
+        sha_update(&s, d.b, 32);
+    }
+    *out = sha_final(&s);
+    return 0;
+}
+
+/* manifest: up to 8 entries, newest first: "e N\n" then N paths */
+typedef struct { Strs *e; int n; } Manifest;
+static Manifest man_read(Dig pre) {
+    Manifest m = {0};
+    Buf b = {0};
+    if (ac_get("m", pre, &b)) return m;
+    char *p = b.p;
+    while (p && *p) {
+        int n = 0;
+        if (sscanf(p, "e %d", &n) != 1) break;
+        p = strchr(p, '\n');
+        if (!p) break;
+        p++;
+        m.e = xrealloc(m.e, (size_t)(m.n + 1) * sizeof *m.e);
+        Strs *s = &m.e[m.n++];
+        memset(s, 0, sizeof *s);
+        for (int i = 0; i < n && *p; i++) {
+            char *e = strchr(p, '\n');
+            if (!e) break;
+            spush_own(s, xstrndup(p, (size_t)(e - p)));
+            p = e + 1;
+        }
+    }
+    free(b.p);
+    return m;
+}
+static void man_write(Dig pre, Strs *deps, Manifest *old) {
+    Buf b = {0};
+    bprintf(&b, "e %d\n", deps->n);
+    for (int i = 0; i < deps->n; i++) bprintf(&b, "%s\n", deps->v[i]);
+    for (int k = 0, kept = 1; k < old->n && kept < 8; k++) {
+        Strs *s = &old->e[k];
+        int same = s->n == deps->n;
+        for (int i = 0; same && i < s->n; i++) same = !strcmp(s->v[i], deps->v[i]);
+        if (same) continue;
+        bprintf(&b, "e %d\n", s->n);
+        for (int i = 0; i < s->n; i++) bprintf(&b, "%s\n", s->v[i]);
+        kept++;
+    }
+    ac_put("m", pre, b.p, b.n);
+    free(b.p);
+}
+
+/* result: "o HEX MODE PATH" lines */
+static int result_restore(Dig key, Action *a, int *restored) {
+    Buf b = {0};
+    if (ac_get("a", key, &b)) return -1;
+    int ok = 0, n = 0;
+    *restored = 0;
+    for (char *p = b.p; p && *p;) {
+        char *e = strchr(p, '\n');
+        if (!e) break;
+        *e = 0;
+        if (p[0] == 'o' && p[1] == ' ') {
+            Dig d;
+            unsigned mode = 0;
+            char *sp = strchr(p + 2, ' ');
+            char *path = sp ? strchr(sp + 1, ' ') : NULL;
+            if (!sp || !path || hex_dig(p + 2, &d) || sscanf(sp + 1, "%o", &mode) != 1) {
+                ok = -1;
+                break;
+            }
+            path++;
+            if (sfind(&a->outputs, path) < 0) {
+                ok = -1;
+                break;
+            }
+            n++;
+            if (!file_fresh(path, d)) {
+                mkdirs_for(path);
+                if (cas_get_file(d, path, (int)mode)) {
+                    ok = -1;
+                    break;
+                }
+                *restored = 1;
+            } else {
+                struct stat st;
+                if (stat(path, &st) == 0 && (st.st_mode & 07777) != mode) chmod(path, mode);
+            }
+        }
+        p = e + 1;
+    }
+    free(b.p);
+    if (!ok && n != a->outputs.n) ok = -1;
+    return ok;
+}
+static int result_store(Dig key, Action *a) {
+    Buf b = {0};
+    bputs(&b, MB_FORMAT "\n");
+    for (int i = 0; i < a->outputs.n; i++) {
+        Dig d;
+        struct stat st;
+        if (stat(a->outputs.v[i], &st) || cas_put_file(a->outputs.v[i], &d)) {
+            free(b.p);
+            return -1;
+        }
+        statcache_put(a->outputs.v[i], d);
+        char h[65];
+        dig_hex(d, h);
+        bprintf(&b, "o %s %o %s\n", h, (unsigned)(st.st_mode & 07777), a->outputs.v[i]);
+    }
+    int r = ac_put("a", key, b.p, b.n);
+    free(b.p);
+    return r;
+}
+
+/* the cache: a hit restores the outputs. 1 hit, 0 miss */
+static int lookup(Action *a) {
+    if (a->depfile) {
+        Manifest m = man_read(a->prekey);
+        int hit = 0;
+        for (int k = 0; k < m.n && !hit; k++) {
+            Dig fk;
+            int restored;
+            if (fullkey(a->prekey, &m.e[k], &fk) == 0 && result_restore(fk, a, &restored) == 0) {
+                a->key = fk;
+                hit = 1;
+            }
+        }
+        for (int k = 0; k < m.n; k++) {
+            for (int i = 0; i < m.e[k].n; i++) free(m.e[k].v[i]);
+            free(m.e[k].v);
+        }
+        free(m.e);
+        return hit;
+    }
+    int restored;
+    a->key = a->prekey;
+    return result_restore(a->key, a, &restored) == 0;
+}
+
+static void parse_depfile(Action *a, Strs *deps) {
+    Buf b = {0};
+    if (readfile(a->depfile, &b)) return;
+    /* make syntax: "out: a b \\\n c"; the first token ending in ':' is the target */
+    char *p = b.p;
+    int seen_colon = 0;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || (*p == '\\' && (p[1] == '\n' || p[1] == '\r'))) p++;
+        if (!*p) break;
+        Buf t = {0};
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+            if (*p == '\\' && p[1] == ' ') {
+                bputc(&t, ' ');
+                p += 2;
+                continue;
+            }
+            if (*p == '\\' && (p[1] == '\n' || p[1] == '\r')) break;
+            bputc(&t, *p++);
+        }
+        char *tok = bstr(&t);
+        size_t l = strlen(tok);
+        if (!seen_colon && l && tok[l - 1] == ':') {
+            seen_colon = 1;
+            free(tok);
+            continue;
+        }
+        if (!seen_colon || !strcmp(tok, ":")) {
+            free(tok);
+            continue;
+        }
+        char *n = path_norm(tok);
+        free(tok);
+        if (!under_tool(n) && sfind(&a->inputs, n) < 0 && sfind(deps, n) < 0) spush(deps, n);
+        free(n);
+    }
+    free(b.p);
+    qsort(deps->v, (size_t)deps->n, sizeof *deps->v, scmp);
+}
+
+/* ---- running ---- */
+static Strs base_env;
+static void child_env(Action *a, Strs *env) {
+    for (int i = 0; i < base_env.n; i++) spush(env, base_env.v[i]);
+    for (int i = 0; i < a->env.n; i++) spush(env, a->env.v[i]);
+    spush_own(env, NULL);
+}
+static int copy_file(const char *from, const char *to) {
+    Buf b = {0};
+    struct stat st;
+    if (stat(from, &st) || readfile(from, &b)) return -1;
+    int r = writefile_atomic(to, b.p, b.n, (int)(st.st_mode & 07777));
+    free(b.p);
+    return r;
+}
+static char *logpath(Action *a) { return fmt("%s/.mb/log/%d", getenv("MB_OUTDIR"), a->id); }
+
+static pid_t spawn(Action *a, Opts *o) {
+    for (int i = 0; i < a->outputs.n; i++) {
+        unlink(a->outputs.v[i]);
+        mkdirs_for(a->outputs.v[i]);
+    }
+    char *lp = a->test ? xstrdup(a->outputs.v[0]) : logpath(a);
+    mkdirs_for(lp);
+    if (o->verbose) {
+        Buf b = {0};
+        for (int i = 0; i < a->argv.n; i++) bprintf(&b, "%s%s", i ? " " : "", a->argv.v[i]);
+        fprintf(stderr, "%s\n", bstr(&b));
+        free(b.p);
+    }
+    Strs env = {0};
+    child_env(a, &env);
+    Strs argv = {0};
+    for (int i = 0; i < a->argv.n; i++) spush(&argv, a->argv.v[i]);
+    spush_own(&argv, NULL);
+    fflush(NULL);
+    pid_t pid = fork();
+    if (pid < 0) die("fork: %s", strerror(errno));
+    if (pid == 0) {
+        int fd = open(lp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            dup2(fd, 1);
+            dup2(fd, 2);
+            close(fd);
+        }
+        int nul = open("/dev/null", O_RDONLY);
+        if (nul >= 0) {
+            dup2(nul, 0);
+            close(nul);
+        }
+        extern char **environ;
+        environ = env.v;
+        execvp(argv.v[0], argv.v);
+        fprintf(stderr, "microbuild: cannot run %s: %s\n", argv.v[0], strerror(errno));
+        _exit(127);
+    }
+    free(lp);
+    for (int i = 0; i < env.n; i++) free(env.v[i]);
+    free(env.v);
+    for (int i = 0; i < argv.n; i++) free(argv.v[i]);
+    free(argv.v);
+    return pid;
+}
+
+/* a small open-addressing map from output path to action */
+typedef struct { char **k; int *v; size_t cap; } Map;
+static uint64_t h64(const char *s) {
+    uint64_t h = 1469598103934665603ull;
+    for (; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
+    return h;
+}
+static void map_put(Map *m, const char *k, int v) {
+    size_t i = h64(k) & (m->cap - 1);
+    while (m->k[i]) i = (i + 1) & (m->cap - 1);
+    m->k[i] = (char *)k;
+    m->v[i] = v;
+}
+static int map_get(Map *m, const char *k) {
+    size_t i = h64(k) & (m->cap - 1);
+    while (m->k[i]) {
+        if (!strcmp(m->k[i], k)) return m->v[i];
+        i = (i + 1) & (m->cap - 1);
+    }
+    return -1;
+}
+
+static void print_log(const char *path, int full) {
+    Buf b = {0};
+    if (readfile(path, &b) == 0 && b.n) {
+        if (!full && b.n > 20000) {
+            fwrite(b.p + b.n - 20000, 1, 20000, stderr);
+        } else fwrite(b.p, 1, b.n, stderr);
+        if (b.p[b.n - 1] != '\n') fputc('\n', stderr);
+    }
+    free(b.p);
+}
+
+int run_graph(Ws *w, Graph *g, Opts *o) {
+    ROOT = w->root;
+    setenv("MB_OUTDIR", w->outdir, 1);
+    const char *keep[] = {"PATH", "HOME", "TMPDIR", NULL};
+    for (int i = 0; keep[i]; i++) {
+        const char *v = getenv(keep[i]);
+        if (v) spush_own(&base_env, fmt("%s=%s", keep[i], v));
+    }
+    if (o->nice) setpriority(PRIO_PROCESS, 0, o->nice);
+    /* edges: an input that is another action's output */
+    Map m = {0};
+    m.cap = 64;
+    while (m.cap < (size_t)g->n * 8 + 64) m.cap *= 2;
+    m.k = calloc(m.cap, sizeof *m.k);
+    m.v = calloc(m.cap, sizeof *m.v);
+    for (int i = 0; i < g->n; i++)
+        for (int j = 0; j < g->a[i]->outputs.n; j++) map_put(&m, g->a[i]->outputs.v[j], i);
+    for (int i = 0; i < g->n; i++) {
+        Action *a = g->a[i];
+        for (int j = 0; j < a->inputs.n; j++) {
+            int p = map_get(&m, a->inputs.v[j]);
+            if (p < 0 || p == i) continue;
+            Action *pa = g->a[p];
+            int dup = 0;
+            for (int k = 0; k < pa->nrdeps; k++) dup |= pa->rdeps[k] == i;
+            if (dup) continue;
+            if (pa->nrdeps == pa->caprdeps) {
+                pa->caprdeps = pa->caprdeps ? pa->caprdeps * 2 : 4;
+                pa->rdeps = xrealloc(pa->rdeps, (size_t)pa->caprdeps * sizeof(int));
+            }
+            pa->rdeps[pa->nrdeps++] = i;
+            a->ndeps_left++;
+        }
+    }
+    int *ready = xmalloc((size_t)g->n * sizeof(int)), nready = 0, running = 0, done = 0, failed = 0, nrun = 0, nhit = 0, ntest_fail = 0;
+    for (int i = 0; i < g->n; i++)
+        if (!g->a[i]->ndeps_left) ready[nready++] = i;
+    double t0 = now_s();
+    int stop = 0;
+    while (done + failed < g->n) {
+        /* start what's ready: cache hits complete at once */
+        while (nready && !stop && running < o->jobs) {
+            Action *a = g->a[ready[--nready]];
+            char *missing = NULL;
+            if (prekey(a, &a->prekey, &missing)) {
+                fprintf(stderr, "microbuild: %s: the input %s is missing\n", a->desc, missing);
+                a->state = 4;
+                failed++;
+                if (!o->keep_going) stop = 1;
+                continue;
+            }
+            if (!a->nocache && lookup(a)) {
+                a->state = 3;
+                a->hit = 1;
+                nhit++;
+                done++;
+                if (a->test) fprintf(stderr, "%s: passed (cached)\n", a->desc);
+                for (int k = 0; k < a->nrdeps; k++)
+                    if (!--g->a[a->rdeps[k]]->ndeps_left) ready[nready++] = a->rdeps[k];
+                continue;
+            }
+            if (!strcmp(a->argv.v[0], "@copy")) {
+                mkdirs_for(a->argv.v[2]);
+                int r = copy_file(a->argv.v[1], a->argv.v[2]);
+                if (!r) result_store(a->prekey, a);
+                a->key = a->prekey;
+                a->state = r ? 4 : 3;
+                if (r) {
+                    failed++;
+                    fprintf(stderr, "microbuild: %s failed\n", a->desc);
+                    if (!o->keep_going) stop = 1;
+                } else {
+                    done++;
+                    nrun++;
+                    for (int k = 0; k < a->nrdeps; k++)
+                        if (!--g->a[a->rdeps[k]]->ndeps_left) ready[nready++] = a->rdeps[k];
+                }
+                continue;
+            }
+            a->pid = spawn(a, o);
+            a->t0 = now_s();
+            a->state = 2;
+            running++;
+        }
+        if (!running) {
+            if (nready && !stop) continue;
+            break;
+        }
+        int st;
+        pid_t pid = waitpid(-1, &st, 0);
+        if (pid < 0) {
+            if (errno == EINTR) continue;
+            die("waitpid: %s", strerror(errno));
+        }
+        Action *a = NULL;
+        for (int i = 0; i < g->n; i++)
+            if (g->a[i]->state == 2 && g->a[i]->pid == pid) a = g->a[i];
+        if (!a) continue;
+        running--;
+        nrun++;
+        int ok = WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        char *lp = a->test ? xstrdup(a->outputs.v[0]) : logpath(a);
+        if (a->test) {
+            fprintf(stderr, "%s: %s (%.1f s)\n", a->desc, ok ? "passed" : "FAILED", now_s() - a->t0);
+            if (!ok) print_log(lp, 0);
+        } else {
+            if (!o->verbose) fprintf(stderr, "%s\n", a->desc);
+            print_log(lp, 1);
+            unlink(lp);
+        }
+        free(lp);
+        if (ok) {
+            for (int i = 0; i < a->outputs.n && ok; i++)
+                if (access(a->outputs.v[i], F_OK)) {
+                    fprintf(stderr, "microbuild: %s did not write %s\n", a->desc, a->outputs.v[i]);
+                    ok = 0;
+                }
+        }
+        if (!ok) {
+            if (!a->test) fprintf(stderr, "microbuild: %s failed (%s %d)\n", a->desc, WIFEXITED(st) ? "exit" : "signal",
+                                  WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
+            else ntest_fail++;
+            a->state = 4;
+            failed++;
+            if (!a->test) {
+                /* no half-written outputs left behind to look up to date */
+                for (int i = 0; i < a->outputs.n; i++) unlink(a->outputs.v[i]);
+            }
+            if (!o->keep_going && !a->test) stop = 1;
+            continue;
+        }
+        /* inputs unchanged while it ran? then cache it */
+        Dig again;
+        int stable = prekey(a, &again, NULL) == 0 && dig_eq(again, a->prekey);
+        a->key = a->prekey;
+        if (a->depfile) {
+            Strs deps = {0};
+            parse_depfile(a, &deps);
+            if (fullkey(a->prekey, &deps, &a->key)) stable = 0;
+            if (stable && !a->nocache) {
+                Manifest old = man_read(a->prekey);
+                man_write(a->prekey, &deps, &old);
+            }
+            for (int i = 0; i < deps.n; i++) free(deps.v[i]);
+            free(deps.v);
+        }
+        if (!a->nocache && stable) result_store(a->key, a);
+        else
+            for (int i = 0; i < a->outputs.n; i++) {
+                Dig d;
+                file_digest(a->outputs.v[i], &d, NULL);
+            }
+        a->state = 3;
+        done++;
+        for (int k = 0; k < a->nrdeps; k++)
+            if (!--g->a[a->rdeps[k]]->ndeps_left) ready[nready++] = a->rdeps[k];
+    }
+    int notrun = g->n - done - failed;
+    fprintf(stderr, "microbuild: %d actions: %d cached, %d run%s", g->n, nhit, nrun - (failed - ntest_fail) - ntest_fail, "");
+    if (failed) fprintf(stderr, ", %d failed", failed);
+    if (notrun) fprintf(stderr, ", %d not run", notrun);
+    fprintf(stderr, " (%.3f s)\n", now_s() - t0);
+    free(ready);
+    return failed || notrun ? 1 : 0;
+}

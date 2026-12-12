@@ -1,0 +1,308 @@
+/* The stat cache (path -> digest while the file's stat is unchanged), the content store and the action cache.
+   Everything on disk is zstd-compressed. Writes are atomic renames: safe across processes and checkouts. */
+#include "mb.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <zstd.h>
+
+static char *cdir;
+const char *cache_dir(void) { return cdir; }
+
+/* ---- the stat cache ---- */
+typedef struct {
+    char *path;
+    uint64_t dev, ino, size;
+    int64_t mtime, ctime;
+    uint32_t mode;
+    Dig d;
+    int racy; /* not trusted across runs: modified too close to when it was hashed */
+} Ent;
+static Ent *tab;
+static size_t tcap, tn;
+static int dirty;
+
+static uint64_t hstr(const char *s) {
+    uint64_t h = 1469598103934665603ull;
+    for (; *s; s++) h = (h ^ (uint8_t)*s) * 1099511628211ull;
+    return h;
+}
+static Ent *lookup(const char *path, int add) {
+    if (add && (tn + 1) * 2 > tcap) {
+        size_t oc = tcap;
+        Ent *old = tab;
+        tcap = tcap ? tcap * 2 : 4096;
+        tab = calloc(tcap, sizeof *tab);
+        if (!tab) die("out of memory");
+        tn = 0;
+        for (size_t i = 0; i < oc; i++)
+            if (old[i].path) {
+                Ent *e = lookup(old[i].path, 1);
+                *e = old[i];
+                tn++;
+            }
+        free(old);
+    }
+    if (!tcap) return NULL;
+    size_t i = hstr(path) & (tcap - 1);
+    while (tab[i].path) {
+        if (!strcmp(tab[i].path, path)) return &tab[i];
+        i = (i + 1) & (tcap - 1);
+    }
+    return add ? &tab[i] : NULL;
+}
+static Ent *ent_put(const char *path) {
+    Ent *e = lookup(path, 1);
+    if (!e->path) {
+        e->path = xstrdup(path);
+        tn++;
+    }
+    return e;
+}
+
+static int zdecomp(const Buf *in, Buf *out) {
+    unsigned long long n = ZSTD_getFrameContentSize(in->p, in->n);
+    if (n == ZSTD_CONTENTSIZE_ERROR || n == ZSTD_CONTENTSIZE_UNKNOWN) return -1;
+    out->n = 0;
+    if (out->cap < n + 1) {
+        out->cap = n + 1;
+        out->p = xrealloc(out->p, out->cap);
+    }
+    size_t r = ZSTD_decompress(out->p, n + 1, in->p, in->n);
+    if (ZSTD_isError(r) || r != n) return -1;
+    out->n = r;
+    out->p[r] = 0;
+    return 0;
+}
+static int zcomp(const void *p, size_t n, Buf *out, int level) {
+    size_t cap = ZSTD_compressBound(n);
+    out->n = 0;
+    if (out->cap < cap + 1) {
+        out->cap = cap + 1;
+        out->p = xrealloc(out->p, out->cap);
+    }
+    size_t r = ZSTD_compress(out->p, cap, p, n, level);
+    if (ZSTD_isError(r)) return -1;
+    out->n = r;
+    return 0;
+}
+
+static void put64(Buf *b, uint64_t v) { bput(b, &v, 8); }
+static uint64_t get64(const char **p) {
+    uint64_t v;
+    memcpy(&v, *p, 8);
+    *p += 8;
+    return v;
+}
+
+static char *statpath(void) { return fmt("%s/stat.zst", cdir); }
+
+void store_open(const char *dir) {
+    cdir = xstrdup(dir);
+    if (mkdirs(cdir)) die("cannot create the cache %s", cdir);
+    Buf z = {0}, b = {0};
+    char *sp = statpath();
+    if (readfile(sp, &z) == 0 && z.n && zdecomp(&z, &b) == 0 && b.n >= 4 && !memcmp(b.p, "MBS1", 4)) {
+        const char *p = b.p + 4, *end = b.p + b.n;
+        while (p + 2 <= end) {
+            uint16_t l;
+            memcpy(&l, p, 2);
+            p += 2;
+            if (p + l + 8 * 5 + 4 + 32 > end) break;
+            char *path = xstrndup(p, l);
+            p += l;
+            Ent *e = ent_put(path);
+            free(path);
+            e->dev = get64(&p);
+            e->ino = get64(&p);
+            e->size = get64(&p);
+            e->mtime = (int64_t)get64(&p);
+            e->ctime = (int64_t)get64(&p);
+            memcpy(&e->mode, p, 4);
+            p += 4;
+            memcpy(e->d.b, p, 32);
+            p += 32;
+        }
+    }
+    free(sp);
+    free(z.p);
+    free(b.p);
+    dirty = 0;
+}
+void store_close(void) {
+    if (!dirty) return;
+    Buf b = {0}, z = {0};
+    bput(&b, "MBS1", 4);
+    for (size_t i = 0; i < tcap; i++) {
+        Ent *e = &tab[i];
+        if (!e->path || e->racy) continue;
+        uint16_t l = (uint16_t)strlen(e->path);
+        bput(&b, &l, 2);
+        bput(&b, e->path, l);
+        put64(&b, e->dev);
+        put64(&b, e->ino);
+        put64(&b, e->size);
+        put64(&b, (uint64_t)e->mtime);
+        put64(&b, (uint64_t)e->ctime);
+        bput(&b, &e->mode, 4);
+        bput(&b, e->d.b, 32);
+    }
+    if (zcomp(b.p, b.n, &z, 1) == 0) {
+        char *sp = statpath();
+        writefile_atomic(sp, z.p, z.n, 0644);
+        free(sp);
+    }
+    free(b.p);
+    free(z.p);
+}
+
+static int64_t ts(struct timespec t) { return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
+static int same(const Ent *e, const struct stat *st) {
+    return e->dev == (uint64_t)st->st_dev && e->ino == (uint64_t)st->st_ino && e->size == (uint64_t)st->st_size &&
+           e->mtime == ts(st->st_mtim) && e->ctime == ts(st->st_ctim) && e->mode == (uint32_t)st->st_mode;
+}
+static void fill(Ent *e, const struct stat *st, Dig d, int trusted) {
+    e->dev = (uint64_t)st->st_dev;
+    e->ino = (uint64_t)st->st_ino;
+    e->size = (uint64_t)st->st_size;
+    e->mtime = ts(st->st_mtim);
+    e->ctime = ts(st->st_ctim);
+    e->mode = (uint32_t)st->st_mode;
+    e->d = d;
+    /* the racy-git rule: a file changed within 100 ms of being hashed may change again within the same timestamp tick */
+    e->racy = !trusted && now_ns() - (e->mtime > e->ctime ? e->mtime : e->ctime) < 100000000;
+    dirty = 1;
+}
+
+static int hash_fd(int fd, Dig *d) {
+    Sha s;
+    sha_init(&s);
+    static char buf[1 << 18];
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof buf);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (!r) break;
+        sha_update(&s, buf, (size_t)r);
+    }
+    *d = sha_final(&s);
+    return 0;
+}
+
+int file_digest(const char *path, Dig *d, int *mode) {
+    struct stat st;
+    if (stat(path, &st)) return -1;
+    if (mode) *mode = (int)(st.st_mode & 07777);
+    Ent *e = lookup(path, 0);
+    if (e && same(e, &st)) {
+        *d = e->d;
+        return 0;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        /* a directory as an input: its listing (names), not its contents */
+        *d = sha_buf("dir", 3);
+        return 0;
+    }
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    int r = hash_fd(fd, d);
+    close(fd);
+    if (r) return -1;
+    fill(ent_put(path), &st, *d, 0);
+    return 0;
+}
+void statcache_put(const char *path, Dig d) {
+    struct stat st;
+    if (stat(path, &st)) return;
+    fill(ent_put(path), &st, d, 1);
+}
+int file_fresh(const char *path, Dig want) {
+    Dig d;
+    if (file_digest(path, &d, NULL)) return 0;
+    return dig_eq(d, want);
+}
+
+/* ---- the content store ---- */
+static char *blobpath(const char *ns, Dig d, const char *ext) {
+    char h[65];
+    dig_hex(d, h);
+    return fmt("%s/%s/%.2s/%s%s", cdir, ns, h, h + 2, ext);
+}
+int cas_has(Dig d) {
+    char *p = blobpath("cas", d, ".zst");
+    int r = access(p, F_OK) == 0;
+    free(p);
+    return r;
+}
+int cas_put_buf(const void *p, size_t n, Dig *d) {
+    *d = sha_buf(p, n);
+    if (cas_has(*d)) return 0;
+    Buf z = {0};
+    int r = -1;
+    if (zcomp(p, n, &z, n > (1 << 20) ? 3 : 6) == 0) {
+        char *bp = blobpath("cas", *d, ".zst");
+        r = writefile_atomic(bp, z.p, z.n, 0444);
+        free(bp);
+    }
+    free(z.p);
+    return r;
+}
+int cas_put_file(const char *path, Dig *d) {
+    Buf b = {0};
+    if (readfile(path, &b)) return -1;
+    int r = cas_put_buf(b.p, b.n, d);
+    free(b.p);
+    return r;
+}
+int cas_get_buf(Dig d, Buf *out) {
+    Buf z = {0};
+    char *bp = blobpath("cas", d, ".zst");
+    int r = readfile(bp, &z);
+    free(bp);
+    if (!r) r = zdecomp(&z, out);
+    free(z.p);
+    if (!r && !dig_eq(sha_buf(out->p, out->n), d)) {
+        warn("a corrupt blob in the cache: ignored");
+        r = -1;
+    }
+    return r;
+}
+int cas_get_file(Dig d, const char *path, int mode) {
+    Buf b = {0};
+    int r = cas_get_buf(d, &b);
+    if (!r) r = writefile_atomic(path, b.p, b.n, mode);
+    free(b.p);
+    if (!r) statcache_put(path, d);
+    return r;
+}
+
+/* ---- the action cache: small records ---- */
+int ac_get(const char *ns, Dig key, Buf *out) {
+    Buf z = {0};
+    char *ext = fmt(".%s", ns);
+    char *bp = blobpath("ac", key, ext);
+    int r = readfile(bp, &z);
+    free(bp);
+    free(ext);
+    if (!r) r = zdecomp(&z, out);
+    free(z.p);
+    return r;
+}
+int ac_put(const char *ns, Dig key, const void *p, size_t n) {
+    Buf z = {0};
+    int r = zcomp(p, n, &z, 3);
+    if (!r) {
+        char *ext = fmt(".%s", ns);
+        char *bp = blobpath("ac", key, ext);
+        r = writefile_atomic(bp, z.p, z.n, 0644);
+        free(bp);
+        free(ext);
+    }
+    free(z.p);
+    return r;
+}

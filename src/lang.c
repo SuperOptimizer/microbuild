@@ -1,0 +1,448 @@
+/* The build-file language: a loop-free subset of Starlark, evaluated as it is parsed.
+     file  := stmt*
+     stmt  := NAME '=' expr | expr
+     expr  := sum ['if' sum 'else' expr]
+     sum   := term (('+' | '%') term)*
+     term  := STR | INT | NAME | NAME '(' args ')' | '[' exprs ']' | '{' (expr ':' expr),* '}' | '(' expr ')'
+   Built-ins: glob(include, exclude=[]), select({platform: value, "default": value}), env(NAME, default),
+   dir(path) (make's $(dir)), exists(path), workspace(out="build"), and the rules (each a call with keyword arguments, `name` among them). */
+#include "mb.h"
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+Val *v_new(int t) {
+    Val *v = xmalloc(sizeof *v);
+    memset(v, 0, sizeof *v);
+    v->t = t;
+    return v;
+}
+Val *v_str(const char *s) {
+    Val *v = v_new(V_STR);
+    v->s = xstrdup(s);
+    return v;
+}
+Val *v_list(void) { return v_new(V_LIST); }
+void v_push(Val *l, Val *x) {
+    if (l->n == l->cap) {
+        l->cap = l->cap ? l->cap * 2 : 8;
+        l->a = xrealloc(l->a, (size_t)l->cap * sizeof *l->a);
+        if (l->t == V_DICT) l->k = xrealloc(l->k, (size_t)l->cap * sizeof *l->k);
+    }
+    l->a[l->n++] = x;
+}
+static void d_set(Val *d, Val *k, Val *v) {
+    for (int i = 0; i < d->n; i++)
+        if (d->k[i]->t == V_STR && k->t == V_STR && !strcmp(d->k[i]->s, k->s)) {
+            d->a[i] = v;
+            return;
+        }
+    v_push(d, v);
+    d->k[d->n - 1] = k;
+}
+Val *v_get(Val *d, const char *key) {
+    if (!d || d->t != V_DICT) return NULL;
+    for (int i = 0; i < d->n; i++)
+        if (d->k[i]->t == V_STR && !strcmp(d->k[i]->s, key)) return d->a[i];
+    return NULL;
+}
+
+/* ---- lexer ---- */
+enum { T_EOF, T_NAME, T_STR, T_INT, T_PUNCT };
+typedef struct {
+    Ws *w;
+    const char *file, *pkg;
+    const char *s, *p;
+    int line;
+    int tok;
+    char *text;
+    long long ival;
+    int tline;
+    Strs vn;
+    Val **vv;
+    int vcap;
+} P;
+
+[[noreturn]] static void perr(P *p, const char *m) { die("%s:%d: %s", p->file, p->tline, m); }
+
+static void next(P *p) {
+    for (;;) {
+        while (*p->p && isspace((unsigned char)*p->p)) {
+            if (*p->p == '\n') p->line++;
+            p->p++;
+        }
+        if (*p->p == '#') {
+            while (*p->p && *p->p != '\n') p->p++;
+            continue;
+        }
+        break;
+    }
+    p->tline = p->line;
+    free(p->text);
+    p->text = NULL;
+    const char *s = p->p;
+    if (!*s) {
+        p->tok = T_EOF;
+        return;
+    }
+    if (isalpha((unsigned char)*s) || *s == '_') {
+        while (isalnum((unsigned char)*p->p) || *p->p == '_') p->p++;
+        p->tok = T_NAME;
+        p->text = xstrndup(s, (size_t)(p->p - s));
+        return;
+    }
+    if (isdigit((unsigned char)*s) || (*s == '-' && isdigit((unsigned char)s[1]))) {
+        p->ival = strtoll(s, (char **)&p->p, 0);
+        p->tok = T_INT;
+        return;
+    }
+    if (*s == '"' || *s == '\'') {
+        char q = *s;
+        Buf b = {0};
+        p->p++;
+        while (*p->p != q) {
+            if (!*p->p || *p->p == '\n') perr(p, "an unterminated string");
+            char c = *p->p++;
+            if (c == '\\') {
+                c = *p->p++;
+                c = c == 'n' ? '\n' : c == 't' ? '\t' : c == '0' ? '\0' : c;
+            }
+            bputc(&b, c);
+        }
+        p->p++;
+        p->tok = T_STR;
+        p->text = bstr(&b);
+        return;
+    }
+    if (strchr("()[]{},:=+%", *s)) {
+        p->p++;
+        p->tok = T_PUNCT;
+        p->text = xstrndup(s, 1);
+        return;
+    }
+    perr(p, "an unexpected character");
+}
+static int is(P *p, const char *punct) { return p->tok == T_PUNCT && !strcmp(p->text, punct); }
+static void expect(P *p, const char *punct) {
+    if (!is(p, punct)) perr(p, fmt("expected '%s'", punct));
+    next(p);
+}
+
+/* ---- variables ---- */
+static Val *var_get(P *p, const char *n) {
+    int i = sfind(&p->vn, n);
+    return i < 0 ? NULL : p->vv[i];
+}
+static void var_set(P *p, const char *n, Val *v) {
+    int i = sfind(&p->vn, n);
+    if (i < 0) {
+        spush(&p->vn, n);
+        if (p->vn.n > p->vcap) {
+            p->vcap = p->vn.cap;
+            p->vv = xrealloc(p->vv, (size_t)p->vcap * sizeof *p->vv);
+        }
+        i = p->vn.n - 1;
+    }
+    p->vv[i] = v;
+}
+
+static const char *RULES[] = {"c_library", "objects", "c_binary", "c_binaries", "gen", "test", "filegroup", "alias", "copy", "install", NULL};
+
+static Val *expr(P *p);
+
+static Val *add(P *p, Val *a, Val *b) {
+    if (a->t == V_LIST && b->t == V_LIST) {
+        Val *l = v_list();
+        for (int i = 0; i < a->n; i++) v_push(l, a->a[i]);
+        for (int i = 0; i < b->n; i++) v_push(l, b->a[i]);
+        return l;
+    }
+    if (a->t == V_STR && b->t == V_STR) {
+        Val *v = v_new(V_STR);
+        v->s = fmt("%s%s", a->s, b->s);
+        return v;
+    }
+    if (a->t == V_INT && b->t == V_INT) {
+        Val *v = v_new(V_INT);
+        v->i = a->i + b->i;
+        return v;
+    }
+    if (a->t == V_DICT && b->t == V_DICT) {
+        Val *d = v_new(V_DICT);
+        for (int i = 0; i < a->n; i++) d_set(d, a->k[i], a->a[i]);
+        for (int i = 0; i < b->n; i++) d_set(d, b->k[i], b->a[i]);
+        return d;
+    }
+    perr(p, "'+' of mismatched types");
+}
+static Val *modulo(P *p, Val *a, Val *b) {
+    if (a->t != V_STR) perr(p, "'%' needs a format string");
+    Buf o = {0};
+    int ai = 0;
+    for (const char *s = a->s; *s; s++) {
+        if (*s != '%') {
+            bputc(&o, *s);
+            continue;
+        }
+        s++;
+        if (*s == '%') {
+            bputc(&o, '%');
+            continue;
+        }
+        if (*s != 's' && *s != 'd') perr(p, "only %s and %d are supported");
+        Val *x = b->t == V_LIST ? (ai < b->n ? b->a[ai++] : NULL) : (ai++ ? NULL : b);
+        if (!x) perr(p, "too few values for the format");
+        if (x->t == V_STR) bputs(&o, x->s);
+        else if (x->t == V_INT) bprintf(&o, "%lld", x->i);
+        else perr(p, "%s of a non-string");
+    }
+    Val *v = v_new(V_STR);
+    v->s = bstr(&o);
+    return v;
+}
+
+static Val *call(P *p, const char *fn) {
+    Val *pos = v_list(), *kw = v_new(V_DICT);
+    expect(p, "(");
+    while (!is(p, ")")) {
+        if (p->tok == T_NAME) {
+            /* NAME '=' expr is a keyword; else the name starts an expression */
+            const char *save = p->p;
+            int sl = p->line;
+            char *n = xstrdup(p->text);
+            next(p);
+            if (is(p, "=")) {
+                next(p);
+                d_set(kw, v_str(n), expr(p));
+                free(n);
+                goto sep;
+            }
+            p->p = save;
+            p->line = sl;
+            free(p->text);
+            p->text = n;
+            p->tok = T_NAME;
+        }
+        v_push(pos, expr(p));
+    sep:
+        if (!is(p, ",")) break;
+        next(p);
+    }
+    expect(p, ")");
+    Ws *w = p->w;
+    if (!strcmp(fn, "glob")) {
+        Val *inc = pos->n > 0 ? pos->a[0] : v_get(kw, "include"), *exc = pos->n > 1 ? pos->a[1] : v_get(kw, "exclude");
+        if (!inc || inc->t != V_LIST) perr(p, "glob() needs a list of patterns");
+        Val *out = v_list();
+        glob_expand(w->root, p->pkg, inc, exc, out);
+        return out;
+    }
+    if (!strcmp(fn, "select")) {
+        Val *d = pos->n ? pos->a[0] : NULL;
+        if (!d || d->t != V_DICT) perr(p, "select() needs a dict");
+        Val *v = v_get(d, w->platform);
+        if (!v) v = v_get(d, "default");
+        if (!v) perr(p, fmt("select(): no value for platform %s and no default", w->platform));
+        return v;
+    }
+    if (!strcmp(fn, "env")) {
+        if (!pos->n || pos->a[0]->t != V_STR) perr(p, "env() needs a name");
+        const char *e = getenv(pos->a[0]->s);
+        if (e) return v_str(e);
+        if (pos->n > 1) return pos->a[1];
+        perr(p, fmt("env(): %s is not set and has no default", pos->a[0]->s));
+    }
+    if (!strcmp(fn, "dir")) { /* make's $(dir): "a/b/c" -> "a/b/", "c" -> "./" */
+        if (!pos->n || pos->a[0]->t != V_STR) perr(p, "dir() needs a string");
+        const char *sl = strrchr(pos->a[0]->s, '/');
+        if (!sl) return v_str("./");
+        Val *v = v_new(V_STR);
+        v->s = xstrndup(pos->a[0]->s, (size_t)(sl - pos->a[0]->s) + 1);
+        return v;
+    }
+    if (!strcmp(fn, "exists")) {
+        if (!pos->n || pos->a[0]->t != V_STR) perr(p, "exists() needs a path");
+        char *a = path_join(w->root, pos->a[0]->s);
+        Val *v = v_new(V_BOOL);
+        v->i = access(a, F_OK) == 0;
+        free(a);
+        return v;
+    }
+    if (!strcmp(fn, "workspace")) {
+        Val *o = v_get(kw, "out");
+        if (o && o->t == V_STR) w->outdir = xstrdup(o->s);
+        return v_new(V_NONE);
+    }
+    for (int i = 0; RULES[i]; i++)
+        if (!strcmp(fn, RULES[i])) {
+            Val *n = v_get(kw, "name");
+            if (!n || n->t != V_STR) perr(p, fmt("%s() needs name = \"...\"", fn));
+            if (pos->n) perr(p, "rules take keyword arguments only");
+            for (int j = 0; j < w->nt; j++)
+                if (!strcmp(w->t[j]->pkg, p->pkg) && !strcmp(w->t[j]->name, n->s)) perr(p, fmt("a second target named %s", n->s));
+            Target *t = xmalloc(sizeof *t);
+            memset(t, 0, sizeof *t);
+            t->pkg = xstrdup(p->pkg);
+            t->name = xstrdup(n->s);
+            t->rule = xstrdup(fn);
+            t->attrs = kw;
+            t->where = fmt("%s:%d", p->file, p->tline);
+            if (w->nt == w->capt) {
+                w->capt = w->capt ? w->capt * 2 : 64;
+                w->t = xrealloc(w->t, (size_t)w->capt * sizeof *w->t);
+            }
+            w->t[w->nt++] = t;
+            return v_new(V_NONE);
+        }
+    perr(p, fmt("unknown function %s()", fn));
+}
+
+static Val *term(P *p) {
+    if (p->tok == T_STR) {
+        Val *v = v_str(p->text);
+        next(p);
+        return v;
+    }
+    if (p->tok == T_INT) {
+        Val *v = v_new(V_INT);
+        v->i = p->ival;
+        next(p);
+        return v;
+    }
+    if (p->tok == T_NAME) {
+        char *n = xstrdup(p->text);
+        next(p);
+        if (is(p, "(")) {
+            Val *v = call(p, n);
+            free(n);
+            return v;
+        }
+        Val *v;
+        if (!strcmp(n, "True") || !strcmp(n, "False")) {
+            v = v_new(V_BOOL);
+            v->i = n[0] == 'T';
+        } else if (!strcmp(n, "None")) v = v_new(V_NONE);
+        else if (!(v = var_get(p, n))) perr(p, fmt("undefined: %s", n));
+        free(n);
+        return v;
+    }
+    if (is(p, "[")) {
+        next(p);
+        Val *l = v_list();
+        while (!is(p, "]")) {
+            v_push(l, expr(p));
+            if (!is(p, ",")) break;
+            next(p);
+        }
+        expect(p, "]");
+        return l;
+    }
+    if (is(p, "{")) {
+        next(p);
+        Val *d = v_new(V_DICT);
+        while (!is(p, "}")) {
+            Val *k = expr(p);
+            expect(p, ":");
+            d_set(d, k, expr(p));
+            if (!is(p, ",")) break;
+            next(p);
+        }
+        expect(p, "}");
+        return d;
+    }
+    if (is(p, "(")) {
+        next(p);
+        Val *v = expr(p);
+        expect(p, ")");
+        return v;
+    }
+    perr(p, "expected a value");
+}
+static int truthy(Val *v) {
+    return v->t == V_BOOL || v->t == V_INT ? v->i != 0 : v->t == V_STR ? v->s[0] != 0 : v->t == V_LIST || v->t == V_DICT ? v->n > 0 : 0;
+}
+static Val *sum(P *p);
+/* expr := sum ['if' sum 'else' expr]; both branches are evaluated (they have no effects but errors) */
+static Val *expr(P *p) {
+    Val *v = sum(p);
+    if (p->tok == T_NAME && !strcmp(p->text, "if")) {
+        next(p);
+        Val *c = sum(p);
+        if (p->tok != T_NAME || strcmp(p->text, "else")) perr(p, "expected 'else'");
+        next(p);
+        Val *e = expr(p);
+        return truthy(c) ? v : e;
+    }
+    return v;
+}
+static Val *sum(P *p) {
+    Val *v = term(p);
+    for (;;) {
+        if (is(p, "+")) {
+            next(p);
+            v = add(p, v, term(p));
+        } else if (is(p, "%")) {
+            next(p);
+            v = modulo(p, v, term(p));
+        } else return v;
+    }
+}
+
+void ws_load_pkg(Ws *w, const char *pkg) {
+    if (sfind(&w->pkgs_loaded, pkg) >= 0) return;
+    spush(&w->pkgs_loaded, pkg);
+    char *rel = path_join(pkg, "BUILD");
+    char *abs = path_join(w->root, rel);
+    Buf b = {0};
+    if (readfile(abs, &b)) die("no BUILD file in %s", *pkg ? pkg : "the workspace root");
+    spush(&w->buildfiles, abs);
+    P p = {.w = w, .file = rel, .pkg = pkg, .s = bstr(&b), .line = 1};
+    p.p = p.s;
+    next(&p);
+    while (p.tok != T_EOF) {
+        if (p.tok == T_NAME) {
+            const char *save = p.p;
+            int sl = p.line;
+            char *n = xstrdup(p.text);
+            next(&p);
+            if (is(&p, "=")) {
+                next(&p);
+                var_set(&p, n, expr(&p));
+                free(n);
+                continue;
+            }
+            p.p = save;
+            p.line = sl;
+            free(p.text);
+            p.text = n;
+            p.tok = T_NAME;
+        }
+        expr(&p);
+    }
+    free(abs);
+}
+
+char *label_canon(const char *l, const char *from) {
+    if (starts_with(l, "//")) {
+        l += 2;
+        const char *c = strchr(l, ':');
+        if (c) return xstrdup(l);
+        const char *s = strrchr(l, '/');
+        return fmt("%s:%s", l, s ? s + 1 : l);
+    }
+    if (l[0] == ':') return fmt("%s%s", from, l);
+    return fmt("%s:%s", from, l);
+}
+Target *ws_find(Ws *w, const char *label, const char *from) {
+    char *c = label_canon(label, from);
+    char *colon = strchr(c, ':');
+    char *pkg = xstrndup(c, (size_t)(colon - c));
+    ws_load_pkg(w, pkg);
+    Target *r = NULL;
+    for (int i = 0; i < w->nt; i++)
+        if (!strcmp(w->t[i]->pkg, pkg) && !strcmp(w->t[i]->name, colon + 1)) r = w->t[i];
+    free(pkg);
+    free(c);
+    return r;
+}
