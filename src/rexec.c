@@ -23,6 +23,7 @@ static void put_str(Buf *b, char tag, const char *s) { bprintf(b, "%c %zu\n%s\n"
 
 /* the spec of an action whose inputs are already digested (prekey done); its input blobs put. 0: ok */
 int rexec_spec(Action *a, Dig key) {
+    remote_request_mode(1);
     Buf b = {0};
     for (int i = 0; i < a->argv.n; i++) put_str(&b, 'A', a->argv.v[i]);
     for (int i = 0; i < a->env.n; i++) put_str(&b, 'E', a->env.v[i]);
@@ -73,6 +74,7 @@ int rexec_spec(Action *a, Dig key) {
     for (int i = 0; i < a->outdirs.n; i++) bprintf(&b, "D %s\n", a->outdirs.v[i]);
     if (!r) r = ac_put("x", key, b.p, b.n) || remote_put_record("x", key) || remote_flush();
     free(b.p);
+    remote_request_mode(0);
     return r;
 }
 

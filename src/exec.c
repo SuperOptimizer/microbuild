@@ -732,7 +732,7 @@ static pid_t spawn(Action *a, Opts *o) {
         if (remote_on() && !a->nocache && remote_lookup(a)) child_restore(a);
         /* remote_exec: the action run elsewhere ($MICROBUILD_EXEC KEY: a worker's microbuild exec-spec), its result
            then a remote hit like any other; or the worker's log and exit status */
-        if (a->remote_exec && getenv("MICROBUILD_EXEC") && remote_on() && remote_upload() && !a->depfile && !a->nocache) {
+        if (a->remote_exec && getenv("MICROBUILD_EXEC") && remote_request() && !a->depfile && !a->nocache) {
             char kh[65];
             a->key = a->prekey;
             dig_hex(a->key, kh);

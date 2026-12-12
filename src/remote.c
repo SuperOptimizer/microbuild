@@ -5,7 +5,8 @@
      REMOTE get --key KEY FILE        a record (action results, manifests): 64 hex, last write wins
      REMOTE put --key KEY FILE
    Reads are tried by an action's own process after a local miss (in parallel); writes only with
-   MICROBUILD_REMOTE_UPLOAD=1 (trusted builders), outputs by the action's process, records at the end of the build. */
+   MICROBUILD_REMOTE_UPLOAD=1 (trusted builders: results), outputs by the action's process, records at the end of the
+   build. MICROBUILD_REMOTE_REQUEST=1 (any client): only what remote execution asks with, blobs and its spec ("x"). */
 #include "mb.h"
 #include <errno.h>
 #include <stdlib.h>
@@ -22,6 +23,13 @@ int remote_upload(void) {
     const char *u = getenv("MICROBUILD_REMOTE_UPLOAD");
     return remote_on() && u && !strcmp(u, "1");
 }
+int remote_request(void) {
+    const char *u = getenv("MICROBUILD_REMOTE_REQUEST");
+    return remote_upload() || (remote_on() && u && !strcmp(u, "1"));
+}
+static int req_mode; /* rexec_spec: a request's puts (blobs, the "x" record) allowed with remote_request() */
+void remote_request_mode(int on) { req_mode = on; }
+static int may_put(const char *ns) { return remote_upload() || (req_mode && remote_request() && (!ns || !strcmp(ns, "x"))); }
 
 /* sh -c "REMOTE args" with stdout to out (or /dev/null), stderr to /dev/null; the exit status */
 static int run(const char *args, const char *out) {
@@ -94,14 +102,14 @@ int remote_get_blob(Dig d) {
     return r;
 }
 int remote_put_file(const char *path) {
-    if (!remote_upload()) return 0;
+    if (!may_put(NULL)) return 0;
     char *a = fmt("put '%s'", path);
     int r = run(a, NULL);
     free(a);
     return r;
 }
 int remote_put_record(const char *ns, Dig key) {
-    if (!remote_upload()) return 0;
+    if (!may_put(ns)) return ns && !strcmp(ns, "x") ? -1 : 0;
     Buf b = {0};
     if (ac_get(ns, key, &b)) return -1;
     char rk[65];
@@ -121,6 +129,6 @@ int remote_put_record(const char *ns, Dig key) {
 }
 /* the end of a build's uploads: one commit of everything staged (the remote's flush) */
 int remote_flush(void) {
-    if (!remote_upload()) return 0;
+    if (!may_put(NULL)) return 0;
     return run("flush", NULL);
 }
