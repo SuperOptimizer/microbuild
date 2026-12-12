@@ -71,6 +71,14 @@ void cache_touch_ac(const char *ns, Dig d);
 int64_t cache_gc(int64_t max, int verbose);
 void cache_autogc(int64_t max);
 
+/* remote.c */
+int remote_on(void);
+int remote_upload(void);
+int remote_get_record(const char *ns, Dig key, Buf *out);
+int remote_get_blob(Dig d);
+int remote_put_file(const char *path);
+int remote_put_record(const char *ns, Dig key);
+
 /* lang.c: the build-file language */
 enum { V_NONE, V_BOOL, V_INT, V_STR, V_LIST, V_DICT };
 typedef struct Val Val;

@@ -2,6 +2,7 @@
 # microbuild's tests: a small workspace built in a temporary directory. usage: tests/run.sh path/to/microbuild [cc]
 set -u
 MB=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+HERE=$(cd "$(dirname "$0")" && pwd)
 CC=${2:-${MCC:-cc}}
 T=$(mktemp -d "${TMPDIR:-/tmp}/mbtest.XXXXXX")
 trap 'rm -rf "$T"' EXIT
@@ -51,6 +52,14 @@ echo "$out" | grep -q -- "-c src/f.c" && echo "$out" | grep -q -- "-o build/app"
 [ "$(cksum < build/src/f.o)" = "$f0" ] && mb && [ "$(ran)" = 2 ] && ok "-n changed nothing" || bad "-n changed something"
 cp "$T/f.h" src/f.h
 "$MB" query --actions :app | grep -q -- "-c src/main.c -o build/src/main.o" && ok "query --actions" || bad "query"
+
+# the remote cache: one cache uploads, a fresh one gets everything from the remote
+FAKE="sh $HERE/fakeremote.sh"
+rm -rf build && MICROBUILD_CACHE="$T/c1" MICROBUILD_REMOTE="$FAKE" FAKEREMOTE_DIR="$T/remote" MICROBUILD_REMOTE_UPLOAD=1 mb && grep -q "records uploaded" "$T/out" && ok "remote: uploaded" || { bad "remote upload"; cat "$T/out"; }
+cp build/app "$T/app2"; rm -rf build
+MICROBUILD_CACHE="$T/c2" MICROBUILD_REMOTE="$FAKE" FAKEREMOTE_DIR="$T/remote" mb && grep -q "from the remote cache" "$T/out" && cmp -s build/app "$T/app2" && ok "remote: a fresh cache builds from the remote, byte-identical" || { bad "remote fetch"; cat "$T/out"; }
+MICROBUILD_CACHE="$T/c2" mb && [ "$(ran)" = 0 ] && ok "remote: then local" || bad "remote then local ran $(ran)"
+rm -rf build "$T/c3" && MICROBUILD_CACHE="$T/c3" MICROBUILD_REMOTE="false" mb && [ "$(build/app)" = 42 ] && ok "remote: a failing remote is a miss" || bad "failing remote"
 
 [ $fails = 0 ] && echo "all passed" || echo "$fails failed"
 [ $fails = 0 ]

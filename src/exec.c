@@ -447,6 +447,73 @@ static void trust_outputs(Action *a) {
     free(b.p);
 }
 
+/* the record's output digests, in output order, as the action's process writes them (spawn): "HEX MODE" lines */
+static void res_from_record(Action *a, const char *rp) {
+    Buf b = {0}, res = {0};
+    if (ac_get("a", a->key, &b)) return;
+    for (int i = 0; i < a->outputs.n; i++)
+        for (char *p = b.p; p && *p;) {
+            char *e = strchr(p, '\n');
+            if (!e) break;
+            char *path = p[0] == 'o' && e - p > 68 ? memchr(p + 67, ' ', (size_t)(e - p - 67)) : NULL;
+            if (path && (size_t)(e - path - 1) == strlen(a->outputs.v[i]) && !strncmp(path + 1, a->outputs.v[i], (size_t)(e - path - 1))) {
+                bput(&res, p + 2, (size_t)(path - p - 2));
+                bputc(&res, '\n');
+                break;
+            }
+            p = e + 1;
+        }
+    writefile_atomic(rp, res.p ? res.p : "", res.n, 0644);
+    free(b.p);
+    free(res.p);
+}
+/* the record's blobs into the local store: 0 when every output's blob is there */
+static int fetch_blobs(Dig key) {
+    Buf b = {0};
+    if (ac_get("a", key, &b)) return -1;
+    int r = 0;
+    for (char *p = b.p; p && *p && !r;) {
+        char *e = strchr(p, '\n');
+        if (!e) break;
+        Dig d;
+        if (p[0] == 'o' && hex_dig(p + 2, &d) == 0 && !cas_has(d)) r = remote_get_blob(d);
+        p = e + 1;
+    }
+    free(b.p);
+    return r;
+}
+/* after a local miss, in the action's own process: the remote's record (through its manifest for a compile) and blobs */
+static int remote_lookup(Action *a) {
+    Buf rec = {0};
+    if (!a->depfile) {
+        a->key = a->prekey;
+        int r = (ac_get("a", a->key, &rec) == 0 || remote_get_record("a", a->key, &rec) == 0) && fetch_blobs(a->key) == 0;
+        free(rec.p);
+        return r;
+    }
+    Manifest local = man_read(a->prekey);
+    Buf mb = {0};
+    if (remote_get_record("m", a->prekey, &mb)) {
+        free(mb.p);
+        return 0;
+    }
+    /* the remote's entries, then the local ones kept */
+    Manifest m = man_read(a->prekey);
+    for (int k = 0; k < local.n; k++) man_write(a->prekey, &local.e[k], &m), m = man_read(a->prekey);
+    int hit = 0;
+    for (int k = 0; k < m.n && !hit; k++) {
+        Dig fk;
+        if (fullkey(a->prekey, &m.e[k], &fk)) continue;
+        if ((ac_get("a", fk, &rec) == 0 || remote_get_record("a", fk, &rec) == 0) && fetch_blobs(fk) == 0) {
+            a->key = fk;
+            hit = 1;
+        }
+    }
+    free(rec.p);
+    free(mb.p);
+    return hit;
+}
+
 static void parse_depfile(Action *a, Strs *deps) {
     Buf b = {0};
     if (readfile(a->depfile, &b)) return;
@@ -537,6 +604,17 @@ static pid_t spawn(Action *a, Opts *o) {
             close(nul);
         }
         extern char **environ;
+        if (remote_on() && !a->nocache && remote_lookup(a)) {
+            int r;
+            DRY = 0;
+            if (result_restore(a->key, a, &r) == 0) {
+                char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
+                res_from_record(a, rp);
+                char *mk = fmt("%s.remote", a->log ? a->log : logpath(a));
+                writefile_atomic(mk, "", 0, 0644);
+                _exit(0);
+            }
+        }
         pid_t cmd = fork();
         if (cmd == 0) {
             environ = env.v;
@@ -572,6 +650,7 @@ static pid_t spawn(Action *a, Opts *o) {
             }
             char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
             if (ok) writefile_atomic(rp, res.p, res.n, 0644);
+            for (int i = 0; ok && remote_upload() && i < a->outputs.n; i++) remote_put_file(a->outputs.v[i]);
         }
         _exit(WEXITSTATUS(st));
     }
@@ -651,6 +730,9 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
             a->ndeps_left++;
         }
     }
+    Dig *up = NULL;
+    const char **upns = NULL;
+    int nup = 0, capup = 0, nremote = 0;
     int *ready = xmalloc((size_t)g->n * sizeof(int)), nready = 0, running = 0, done = 0, failed = 0, nrun = 0, nhit = 0, ntest_fail = 0;
     for (int i = 0; i < g->n; i++)
         if (!g->a[i]->ndeps_left) ready[nready++] = i;
@@ -820,7 +902,25 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
             for (int i = 0; i < deps.n; i++) free(deps.v[i]);
             free(deps.v);
         }
-        if (!a->nocache && stable) result_store(a->key, a);
+        int from_remote = 0;
+        {
+            char *mk = fmt("%s.remote", a->log ? a->log : logpath(a));
+            if (unlink(mk) == 0) from_remote = 1, nremote++;
+            free(mk);
+        }
+        if (!a->nocache && stable && result_store(a->key, a) == 0 && remote_upload() && !from_remote) {
+            if (nup + 2 > capup) {
+                capup = capup ? capup * 2 : 64;
+                up = xrealloc(up, (size_t)capup * sizeof *up);
+                upns = xrealloc(upns, (size_t)capup * sizeof *upns);
+            }
+            up[nup] = a->key;
+            upns[nup++] = "a";
+            if (a->depfile) {
+                up[nup] = a->prekey;
+                upns[nup++] = "m";
+            }
+        }
         else {
             char *rp = fmt("%s.res", a->log ? a->log : logpath(a));
             unlink(rp);
@@ -836,12 +936,30 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
         for (int k = 0; k < a->nrdeps; k++)
             if (!--g->a[a->rdeps[k]]->ndeps_left) ready[nready++] = a->rdeps[k];
     }
+    /* the records, after every blob: in -j processes */
+    if (nup) {
+        int per = (nup + o->jobs - 1) / o->jobs, kids = 0;
+        fflush(NULL);
+        for (int s0 = 0; s0 < nup; s0 += per) {
+            pid_t pid = fork();
+            if (pid == 0) {
+                for (int k = s0; k < s0 + per && k < nup; k++) remote_put_record(upns[k], up[k]);
+                _exit(0);
+            }
+            if (pid > 0) kids++;
+        }
+        while (kids > 0 && (wait(NULL) > 0 || errno == EINTR)) kids--;
+    }
+    free(up);
+    free(upns);
     int notrun = g->n - done - failed;
     if (o->dry || (o->quiet && !failed && !notrun)) {
         free(ready);
         return 0;
     }
     fprintf(stderr, "microbuild: %d actions: %d cached, %d run%s", g->n, nhit, nrun - (failed - ntest_fail) - ntest_fail, "");
+    if (nremote) fprintf(stderr, " (%d from the remote cache)", nremote);
+    if (nup) fprintf(stderr, ", %d records uploaded", nup);
     if (failed) fprintf(stderr, ", %d failed", failed);
     if (notrun) fprintf(stderr, ", %d not run", notrun);
     fprintf(stderr, " (%.3f s)\n", now_s() - t0);
