@@ -90,6 +90,10 @@ filegroup(name = "both", srcs = [":use", ":inner"])
 EOF2
 mbo :both && [ -f build/inst/lib/sub/b ] && mbo :both && [ "$(ran)" = 0 ] && ok "out_dirs: nested in another, no-op" || bad "nested ran $(ran)"
 rm build/inst/bin/t && mbo :both && [ "$(ran)" = 0 ] && [ -f build/inst/lib/sub/b ] && [ -x build/inst/bin/t ] && ok "out_dirs: the outer tree restored, the inner one kept" || { bad "nested restore"; cat "$T/out"; }
+cat >> BUILD <<'EOF2'
+gen(name = "maybe", out_dirs = ["notmade"], outs = ["m.txt"], cmd = "echo > $(OUT)")
+EOF2
+mbo :maybe && [ ! -e build/notmade ] && mkdir build/notmade && mbo :maybe && [ "$(ran)" = 0 ] && [ ! -e build/notmade ] && ok "out_dirs: one the command did not make is absent, and kept so" || bad "absent out_dir ran $(ran)"
 printf 'v3\n' > in.txt && MICROBUILD_ROOT="$T/od" "$MB" -n > "$T/out" 2>&1; grep -q 'cp in.txt' "$T/out" && ! grep -q v3 build/inst/lib/a && ok "out_dirs: -n" || bad "out_dirs -n"
 cd "$T/ws"
 

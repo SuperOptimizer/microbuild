@@ -295,7 +295,7 @@ int rmtree(const char *p) { return rmtree_in(p, p); }
 static int tree_store_in(const char *dir, const char *top, Buf *out) {
     Strs names = {0};
     if (skipped(dir, top)) return 0;
-    if (listdir(dir, &names)) return -1;
+    if (listdir(dir, &names)) return errno == ENOENT && !strcmp(dir, top) ? 0 : -1; /* (an out_dir not made: absent) */
     bprintf(out, "e %s\n", dir);
     int r = 0;
     for (int i = 0; i < names.n; i++) {

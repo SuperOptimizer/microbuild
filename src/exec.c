@@ -405,6 +405,8 @@ static int result_restore(Dig key, Action *a, int *restored) {
                 }
                 if (fresh && !entry_fresh(lines.v[j])) fresh = 0;
             }
+            struct stat dst;
+            if (j == i + 1 && lstat(l + 2, &dst) == 0) fresh = 0; /* recorded absent, now there */
             if (!fresh) {
                 *restored = 1;
                 if (DRY) {
@@ -1007,11 +1009,6 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
         }
         free(lp);
         if (ok) {
-            for (int i = 0; i < a->outdirs.n && ok; i++)
-                if (access(a->outdirs.v[i], F_OK)) {
-                    fprintf(stderr, "microbuild: %s did not write %s/\n", a->desc, a->outdirs.v[i]);
-                    ok = 0;
-                }
             for (int i = 0; i < a->outputs.n && ok; i++)
                 if (access(a->outputs.v[i], F_OK)) {
                     fprintf(stderr, "microbuild: %s did not write %s\n", a->desc, a->outputs.v[i]);
