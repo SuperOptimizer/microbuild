@@ -5,7 +5,7 @@
      sum   := post (('+' | '%') post)*;  post := term ('[' i ']' | '[' [i] ':' [i] ']')*
      term  := STR | INT | NAME | NAME '(' args ')' | '[' exprs ']' | '{' (expr ':' expr),* '}' | '(' expr ')'
    Built-ins: glob(include, exclude=[]), select({platform: value, "default": value}), env(NAME, default),
-   dir(path) (make's $(dir)), exists(path), words(string), workspace(out="build"), and the rules (each a call with keyword arguments, `name` among them). */
+   dir(path) (make's $(dir)), exists(path), words(string), cksum([files]), workspace(out="build"), and the rules (each a call with keyword arguments, `name` among them). */
 #include "mb.h"
 #include <ctype.h>
 #include <limits.h>
@@ -273,6 +273,34 @@ static Val *call(P *p, const char *fn) {
             c = e;
         }
         return l;
+    }
+    if (!strcmp(fn, "cksum")) { /* POSIX cksum of the files' concatenation, as `cat FILES | cksum` (a string) */
+        if (!pos->n || pos->a[0]->t != V_LIST) perr(p, "cksum() needs a list of files");
+        static uint32_t tab[256];
+        if (!tab[1])
+            for (uint32_t i = 0; i < 256; i++) {
+                uint32_t c = i << 24;
+                for (int k = 0; k < 8; k++) c = c & 0x80000000u ? (c << 1) ^ 0x04C11DB7u : c << 1;
+                tab[i] = c;
+            }
+        uint32_t crc = 0;
+        uint64_t len = 0;
+        for (int i = 0; i < pos->a[0]->n; i++) {
+            Val *f = pos->a[0]->a[i];
+            if (f->t != V_STR) perr(p, "cksum(): a file that is not a string");
+            char *rel = path_join(p->pkg, f->s), *a = path_join(w->root, rel);
+            Buf b = {0};
+            if (readfile(a, &b)) perr(p, fmt("cksum(): cannot read %s", rel));
+            for (size_t j = 0; j < b.n; j++) crc = (crc << 8) ^ tab[(crc >> 24) ^ (uint8_t)b.p[j]];
+            len += b.n;
+            free(b.p);
+            free(rel);
+            free(a);
+        }
+        for (; len; len >>= 8) crc = (crc << 8) ^ tab[(crc >> 24) ^ (uint8_t)(len & 0xff)];
+        Val *v = v_new(V_STR);
+        v->s = fmt("%u", ~crc);
+        return v;
     }
     if (!strcmp(fn, "exists")) {
         if (!pos->n || pos->a[0]->t != V_STR) perr(p, "exists() needs a path");
