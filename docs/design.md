@@ -173,21 +173,22 @@ and the gate call), so documented commands and the gate keep working; the shim g
 
 ## Status (2026-12-11)
 - **Done:**
-  - the language;
-  - the objects, c_library, c_binary, c_binaries, gen, test (cached, sharded), copy and filegroup rules;
-  - keys with -MMD manifests, the stat cache, the zstd CAS/AC and early cutoff;
-  - parallel store and restore, -n, gc;
-  - the remote cache over the agreed `coord cache` CLI (tests/fakeremote.sh stands in until coordinator ships it).
-- **nwc:** `make` is a shim over microbuild (BUILD). Byte-identical outputs: 242 files.
-- **microc:** stage 0 has a BUILD. mcc and libc.a are byte-identical, and the cold build takes 15 s against 68 s (-j4).
-- **Next:**
-  - gpu_kernel, rootfs_image (microrootfs), install (desk-install), lockfile check/fetch;
-  - remote execution;
-  - the rest of microc's mk*.sh as gen rules;
-  - mega and the split repos.
+  - the language (plus abspath, readfile, cksum);
+  - the objects (obj_name), c_library, c_binary, c_binaries, gen (out_dirs: whole trees, nested, absent), test
+    (cached, sharded, tools), copy, filegroup, gpu_kernel, rootfs_image (OCI layout), install rules;
+  - keys with -MMD manifests, the stat cache, the zstd CAS/AC and early cutoff; parallel store and restore, -n, gc;
+  - the remote cache over `coord cache` (live; records staged, one flush per build) and remote execution
+    (remote_exec, `microbuild exec-spec`, `$MICROBUILD_EXEC`).
+- **Migrated (outputs byte-identical to make's, make kept as a shim):** nwc (main), sassy, microlibc, nvrm, recon (main);
+  microc stage 0 (a950's mcc bump), microc tools/x64/cuda and hostfs (wf/mbtools, next bump); mega (two branches with
+  its owner). microcuda builds inside microc (:cuda). Dashboard: coordinator site/feeds/microbuild.json.
+- **Next:** remote exec through a blocking `coord submit` (ad5a), uploads from gate/warm/tune at the gate cutover,
+  microrootfs's :hostfs (vendored microc), microc desk-install as an install target, lockfile fetch.
 - **Learned:**
   - GNU make's `$(wildcard)` sorts by the locale (glob(3) collates). The same tree linked mcc in another function
     order under en_US.UTF-8 than under C. microbuild sorts by bytes; microc's Makefile now uses `$(sort ...)`.
+  - The same locale bug was in nvrm's, recon's and microbuild's own Makefiles (link order), and in mkcuda.sh's
+    SASS stamp; all sorted / LC_ALL=C now.
   - mcc writes the cwd into -g objects until `-ffile-prefix-map` (microc, a950) is installed. Until then the cwd is
     in the key of such actions. With the map, the key drops it.
 
