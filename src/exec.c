@@ -840,6 +840,7 @@ int run_graph(Ws *w, Graph *g, Opts *o) {
     for (int i = 0; i < g->n; i++)
         for (int j = 0; j < g->a[i]->outdirs.n; j++) {
             spush(&dirs, g->a[i]->outdirs.v[j]);
+            spush(&tree_skip, g->a[i]->outdirs.v[j]);
             dirowner = xrealloc(dirowner, (size_t)(ndir + 1) * sizeof *dirowner);
             dirowner[ndir++] = i;
         }

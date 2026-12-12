@@ -84,6 +84,12 @@ echo junk > build/inst/lib/x; rm build/inst/bin/t; mbo && [ "$(ran)" = 0 ] && [ 
 rm -rf build && mbo && [ "$(ran)" = 0 ] && [ "$(cat build/n.txt)" = "v1
 v1" ] && ok "out_dirs: restored from the cache" || bad "out_dirs cache ran $(ran)"
 printf 'v2\n' > in.txt && mbo && [ "$(ran)" = 2 ] && grep -q v2 build/n.txt && ok "out_dirs: an input edit reruns the tree and its consumer" || bad "out_dirs edit ran $(ran)"
+cat >> BUILD <<'EOF2'
+gen(name = "inner", srcs = [":tree"], out_dirs = ["inst/lib/sub"], cmd = "mkdir -p $(OUT_DIR)/inst/lib/sub && cp build/inst/lib/a $(OUT_DIR)/inst/lib/sub/b")
+filegroup(name = "both", srcs = [":use", ":inner"])
+EOF2
+mbo :both && [ -f build/inst/lib/sub/b ] && mbo :both && [ "$(ran)" = 0 ] && ok "out_dirs: nested in another, no-op" || bad "nested ran $(ran)"
+rm build/inst/bin/t && mbo :both && [ "$(ran)" = 0 ] && [ -f build/inst/lib/sub/b ] && [ -x build/inst/bin/t ] && ok "out_dirs: the outer tree restored, the inner one kept" || { bad "nested restore"; cat "$T/out"; }
 printf 'v3\n' > in.txt && MICROBUILD_ROOT="$T/od" "$MB" -n > "$T/out" 2>&1; grep -q 'cp in.txt' "$T/out" && ! grep -q v3 build/inst/lib/a && ok "out_dirs: -n" || bad "out_dirs -n"
 cd "$T/ws"
 

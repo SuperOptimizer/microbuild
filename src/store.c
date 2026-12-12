@@ -227,6 +227,10 @@ static int listdir(const char *dir, Strs *out) {
     qsort(out->v, (size_t)out->n, sizeof *out->v, scmp);
     return 0;
 }
+/* every action's out_dirs: a tree nested in another's belongs to its own action, skipped by the outer one's store,
+   removal and digest */
+Strs tree_skip;
+static int skipped(const char *p, const char *top) { return strcmp(p, top) && sfind(&tree_skip, p) >= 0; }
 static void tree_walk(Sha *s, const char *root, const char *rel) {
     char *dir = rel[0] ? path_join(root, rel) : xstrdup(root);
     Strs names = {0};
@@ -235,7 +239,7 @@ static void tree_walk(Sha *s, const char *root, const char *rel) {
         char *r = rel[0] ? path_join(rel, names.v[i]) : xstrdup(names.v[i]);
         char *a = path_join(root, r);
         struct stat st;
-        if (lstat(a, &st) == 0) {
+        if (!skipped(a, root) && lstat(a, &st) == 0) {
             sha_str(s, r);
             if (S_ISDIR(st.st_mode)) {
                 sha_str(s, "d");
@@ -270,25 +274,27 @@ int tree_digest(const char *dir, Dig *d) {
     *d = sha_final(&s);
     return 0;
 }
-/* rm -rf, never following links */
-int rmtree(const char *p) {
+static int rmtree_in(const char *p, const char *top) {
     struct stat st;
+    if (skipped(p, top)) return 0;
     if (lstat(p, &st)) return errno == ENOENT ? 0 : -1;
     if (!S_ISDIR(st.st_mode)) return unlink(p);
     Strs names = {0};
     listdir(p, &names);
     for (int i = 0; i < names.n; i++) {
         char *c = path_join(p, names.v[i]);
-        rmtree(c);
+        rmtree_in(c, top);
         free(c);
         free(names.v[i]);
     }
     free(names.v);
-    return rmdir(p);
+    return rmdir(p) && errno != ENOTEMPTY ? -1 : 0;
 }
+int rmtree(const char *p) { return rmtree_in(p, p); }
 /* a tree's record lines, every file stored in the content store: "e DIR", "f HEX MODE FILE", "l FILE\tTARGET" (full paths) */
-int tree_store(const char *dir, Buf *out) {
+static int tree_store_in(const char *dir, const char *top, Buf *out) {
     Strs names = {0};
+    if (skipped(dir, top)) return 0;
     if (listdir(dir, &names)) return -1;
     bprintf(out, "e %s\n", dir);
     int r = 0;
@@ -296,7 +302,7 @@ int tree_store(const char *dir, Buf *out) {
         char *c = path_join(dir, names.v[i]);
         struct stat st;
         if (lstat(c, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) r |= tree_store(c, out);
+            if (S_ISDIR(st.st_mode)) r |= tree_store_in(c, top, out);
             else if (S_ISLNK(st.st_mode)) {
                 char l[4096];
                 ssize_t n = readlink(c, l, sizeof l - 1);
@@ -319,6 +325,7 @@ int tree_store(const char *dir, Buf *out) {
     free(names.v);
     return r;
 }
+int tree_store(const char *dir, Buf *out) { return tree_store_in(dir, dir, out); }
 int file_digest(const char *path, Dig *d, int *mode) {
     struct stat st;
     if (stat(path, &st)) return -1;

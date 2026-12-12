@@ -60,6 +60,7 @@ int file_fresh(const char *path, Dig want);           /* the file is there with 
 void statcache_put(const char *path, Dig d);
 int tree_digest(const char *dir, Dig *d);
 int rmtree(const char *path);
+extern Strs tree_skip;
 int tree_store(const char *dir, Buf *out);         /* after we wrote the file ourselves */
 int cas_put_file(const char *path, Dig *d);           /* store the file, gives its digest */
 int cas_has(Dig d);
