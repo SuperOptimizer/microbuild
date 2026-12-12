@@ -33,6 +33,7 @@ A subset of Starlark with no loops and no functions of your own:
   - `select({"linux-x64": v, "default": w})`: picks on the target platform (`--platform`; the default is the host:
     `linux-x64`, `linux-arm64`, `darwin-arm64`).
   - `env("NAME", default)`, `dir(path)` (make's `$(dir)`), `exists(path)` and `words(string)` (split on whitespace).
+  - `abspath(p)`: make's `$(abspath)`: p from the workspace root, made absolute lexically.
   - `cksum([files])`: POSIX cksum of the files' concatenation, as a string.
   - `x[i]` and `x[a:b]` index and slice lists and strings.
 - **Labels:** `:name` in the same BUILD, `//dir:name` in another. Source paths are relative to the BUILD file's directory.
