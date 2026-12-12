@@ -435,6 +435,121 @@ static void rule_copy(Target *t) {
     }
 }
 
+/* install: the outputs of srcs (files, links, whole out_dir trees) copied to dest, a directory outside the
+   workspace (make's install / desk-install), each at its path without strip_prefix (default build/<pkg>). Never
+   cached (dest is not the workspace's), but a file already there with the same contents is left alone. Its output:
+   build/.mb/install/<pkg>/<name>.list, what it installed. dest empty: an error when the target is built. */
+static void rule_install(Target *t) {
+    Strs srcs = {0};
+    resolve_srcs(t, "srcs", &srcs);
+    const char *dest = attr_str(t, "dest", "");
+    char *defstrip = outpath(t, "");
+    const char *strip = attr_str(t, "strip_prefix", defstrip);
+    char *ln = fmt(".mb/install/%s/%s.list", t->pkg, t->name), *lp = path_join(W->outdir, ln), *list = path_norm(lp);
+    Action *a = graph_new_action(G);
+    if (*dest) {
+        spush(&a->argv, mb_self);
+        spush(&a->argv, "install-files");
+        spush(&a->argv, list);
+        spush(&a->argv, dest);
+        spush(&a->argv, strip);
+        for (int i = 0; i < srcs.n; i++) spush(&a->argv, srcs.v[i]);
+    } else {
+        spush(&a->argv, "/bin/sh");
+        spush(&a->argv, "-c");
+        spush_own(&a->argv, fmt("echo 'install %s: no dest (DEST=...)' >&2; exit 2", t->name));
+    }
+    for (int i = 0; i < srcs.n; i++) spush(&a->inputs, srcs.v[i]);
+    a->tool = *dest ? xstrdup(mb_self) : NULL;
+    a->nocache = 1;
+    add_out(a, t, list);
+    spush(&t->outs, list);
+    a->desc = fmt("INSTALL %s:%s -> %s", t->pkg, t->name, dest);
+    free(defstrip), free(ln), free(lp), free(list);
+}
+
+/* gpu_kernel: each .cu in srcs, for each GPU in archs (mcc's --cuda-arch: "1200a", "1000a", "1030a", "890"), compiled by
+   cc (an mcc) with --ptx-out: <stem>.<arch>.o and <stem>.<arch>.ptx; then the PTX to <stem>.<arch>.cubin by sass:
+   "own" (default: pxtool elf, our own SASS; SASS_SM from the arch) or "ptxas" (NVIDIA's, ptxas = its path: a
+   reference). copts: mcc's flags; pxtool, ptxas: a path or a label. Every step its own action, keyed by content. */
+static void rule_gpu(Target *t) {
+    Strs srcs = {0}, archs = {0}, copts = {0};
+    resolve_srcs(t, "srcs", &srcs);
+    attr_strs(t, "archs", &archs);
+    attr_strs(t, "copts", &copts);
+    if (!archs.n) spush(&archs, "1200a");
+    const char *sass = attr_str(t, "sass", "own");
+    int own = !strcmp(sass, "own");
+    if (!own && strcmp(sass, "ptxas")) terr(t, "sass is \"own\" or \"ptxas\"");
+    const char *tool = own ? attr_str(t, "pxtool", NULL) : attr_str(t, "ptxas", "ptxas");
+    if (!tool) terr(t, "sass = \"own\" needs pxtool (sassy's, a path or a label)");
+    char *toolp = NULL, *toolin = NULL;
+    if (is_label(tool)) {
+        Target *d = ws_find(W, tool, t->pkg);
+        if (!d) terr(t, fmt("no target %s", tool));
+        analyse(d);
+        if (d->outs.n != 1) terr(t, fmt("%s must have one output", tool));
+        toolp = xstrdup(d->outs.v[0]);
+        toolin = toolp;
+    } else toolp = xstrdup(tool);
+    for (int i = 0; i < srcs.n; i++) {
+        const char *src = srcs.v[i];
+        char *b = base(src), *dot = strrchr(b, '.');
+        if (dot) *dot = 0;
+        for (int k = 0; k < archs.n; k++) {
+            const char *A = archs.v[k];
+            char *on = fmt("%s.%s.o", b, A), *pn = fmt("%s.%s.ptx", b, A), *cn = fmt("%s.%s.cubin", b, A);
+            char *obj = outpath(t, on), *ptx = outpath(t, pn), *cub = outpath(t, cn);
+            Action *a = graph_new_action(G);
+            const char *cc = resolve_cc(t, a);
+            spush(&a->argv, cc);
+            for (int j = 0; j < copts.n; j++) spush(&a->argv, copts.v[j]);
+            spush_own(&a->argv, fmt("--cuda-arch=%s", A));
+            spush_own(&a->argv, fmt("--ptx-out=%s", ptx));
+            spush(&a->argv, "-c");
+            spush(&a->argv, src);
+            spush(&a->argv, "-o");
+            spush(&a->argv, obj);
+            spush(&a->inputs, src);
+            Strs extra = {0};
+            resolve_srcs(t, "inputs", &extra);
+            for (int j = 0; j < extra.n; j++) spush(&a->inputs, extra.v[j]);
+            add_out(a, t, obj);
+            add_out(a, t, ptx);
+            a->desc = fmt("PTX %s", ptx);
+            Action *c = graph_new_action(G);
+            if (own) {
+                /* SASS_SM: the arch's number without its last digit ("1200a" -> 120) */
+                char num[16] = "";
+                size_t n = strspn(A, "0123456789");
+                if (n >= 2 && n < sizeof num) memcpy(num, A, n - 1), num[n - 1] = 0;
+                spush(&c->argv, toolp);
+                spush(&c->argv, "elf");
+                spush(&c->argv, cub);
+                spush(&c->argv, ptx);
+                spush_own(&c->env, fmt("SASS_SM=%s", num));
+            } else {
+                char num[16] = "";
+                size_t n = strspn(A, "0123456789");
+                if (n >= 2 && n < sizeof num) memcpy(num, A, n - 1), num[n - 1] = 0;
+                spush(&c->argv, toolp);
+                spush_own(&c->argv, fmt("-arch=sm_%s%s", num, A[n] ? A + n : ""));
+                spush(&c->argv, ptx);
+                spush(&c->argv, "-o");
+                spush(&c->argv, cub);
+            }
+            if (toolin) spush(&c->inputs, toolin);
+            else c->tool = xstrdup(toolp);
+            spush(&c->inputs, ptx);
+            add_out(c, t, cub);
+            c->desc = fmt("SASS %s", cub);
+            spush(&t->outs, cub);
+            free(on), free(pn), free(cn), free(obj), free(ptx), free(cub);
+        }
+        free(b);
+    }
+}
+
 /* rootfs_image: a root file system's tar, made by cmd (a /bin/sh command, hermetic: the declared env only, no
    network), then an OCI image layout of it (microbuild oci). $(TAR): the tar cmd writes; $(SRCS), $(OUT_DIR).
    srcs, tools: its inputs; lock: the lockfile whose hash the manifest carries (and which is an input); arch
@@ -546,6 +661,8 @@ static void analyse(Target *t) {
     else if (!strcmp(t->rule, "test")) rule_test(t);
     else if (!strcmp(t->rule, "copy")) rule_copy(t);
     else if (!strcmp(t->rule, "rootfs_image")) rule_rootfs(t);
+    else if (!strcmp(t->rule, "gpu_kernel")) rule_gpu(t);
+    else if (!strcmp(t->rule, "install")) rule_install(t);
     else if (!strcmp(t->rule, "filegroup") || !strcmp(t->rule, "alias")) rule_group(t);
     else terr(t, "this rule is not implemented yet");
     t->analysed = 2;

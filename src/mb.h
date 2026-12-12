@@ -159,6 +159,7 @@ int run_graph(Ws *w, Graph *g, Opts *o);
 Dig tool_identity(const char *tool);
 int lock_hash(const char *path, char hex[65]);
 int oci_main(int argc, char **argv);
+int install_main(int argc, char **argv);
 extern char *mb_self;
 Dig host_cpu_id(void);
 

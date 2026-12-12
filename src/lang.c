@@ -148,7 +148,7 @@ static void var_set(P *p, const char *n, Val *v) {
     p->vv[i] = v;
 }
 
-static const char *RULES[] = {"c_library", "objects", "c_binary", "c_binaries", "gen", "test", "filegroup", "alias", "copy", "install", "rootfs_image", NULL};
+static const char *RULES[] = {"c_library", "objects", "c_binary", "c_binaries", "gen", "test", "filegroup", "alias", "copy", "install", "rootfs_image", "gpu_kernel", NULL};
 
 static Val *expr(P *p);
 

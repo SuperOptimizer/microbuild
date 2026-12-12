@@ -118,5 +118,31 @@ if tar --version 2>/dev/null | grep -q GNU; then
 fi
 cd "$T/ws"
 
+# gpu_kernel: .cu to PTX (cc's --ptx-out) to a cubin per arch (here stand-ins for mcc and ptxas: the wiring)
+mkdir -p "$T/gk" && cd "$T/gk" && git init -q . && echo 'kernel' > k.cu
+printf '#!/bin/sh\nfor a; do case $a in --ptx-out=*) p=${a#--ptx-out=};; --cuda-arch=*) A=${a#--cuda-arch=};; esac; done\nwhile [ $# -gt 1 ]; do [ "$1" = -o ] && o=$2; shift; done\necho "ptx $A" > $p; echo obj > $o\n' > fakecc
+printf '#!/bin/sh\n(echo "$1"; cat "$2") > "$4"\n' > fakeptxas; chmod +x fakecc fakeptxas
+cat > BUILD <<EOF2
+gpu_kernel(name = "k", srcs = ["k.cu"], cc = "$T/gk/fakecc", archs = ["1200a", "1030a"], sass = "ptxas", ptxas = "$T/gk/fakeptxas")
+EOF2
+mbg() { MICROBUILD_ROOT="$T/gk" "$MB" "$@" > "$T/out" 2>&1; }
+mbg :k && [ "$(cat build/k.1200a.cubin)" = "-arch=sm_120a
+ptx 1200a" ] && [ "$(cat build/k.1030a.cubin)" = "-arch=sm_103a
+ptx 1030a" ] && ok "gpu_kernel: a cubin per arch, through the PTX" || { bad "gpu_kernel"; cat "$T/out"; }
+mbg :k && [ "$(ran)" = 0 ] && ok "gpu_kernel: no-op" || bad "gpu_kernel no-op ran $(ran)"
+cd "$T/ws"
+
+# install: outputs (a file, an out_dir tree with a link) copied outside the workspace, strip_prefix kept off
+mkdir -p "$T/in" && cd "$T/in" && git init -q . && echo v1 > a.txt
+cat > BUILD <<EOF2
+gen(name = "f", srcs = ["a.txt"], outs = ["stage/bin/a"], cmd = "cp a.txt \$(OUT) && chmod +x \$(OUT)")
+gen(name = "t", out_dirs = ["stage/lib"], cmd = "mkdir -p \$(OUT_DIR)/stage/lib && echo L > \$(OUT_DIR)/stage/lib/x && ln -s x \$(OUT_DIR)/stage/lib/y")
+install(name = "inst", srcs = [":f", ":t"], dest = "$T/dest", strip_prefix = "build/stage")
+EOF2
+mbi() { MICROBUILD_ROOT="$T/in" "$MB" "$@" > "$T/out" 2>&1; }
+mbi :inst && [ -x "$T/dest/bin/a" ] && [ "$(cat "$T/dest/lib/x")" = L ] && [ "$(readlink "$T/dest/lib/y")" = x ] && grep -q "$T/dest/lib/y" build/.mb/install/inst.list && ok "install: files and trees to dest, links kept" || { bad "install"; cat "$T/out"; ls -R "$T/dest"; }
+echo v2 > a.txt && mbi :inst && [ "$(cat "$T/dest/bin/a")" = v2 ] && ok "install: reinstalls what changed" || bad "install v2"
+cd "$T/ws"
+
 [ $fails = 0 ] && echo "all passed" || echo "$fails failed"
 [ $fails = 0 ]
