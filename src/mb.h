@@ -157,6 +157,9 @@ Action *graph_new_action(Graph *g);
 typedef struct { int jobs; int verbose; int keep_going; int explain; int nice; int dry; int quiet; } Opts;
 int run_graph(Ws *w, Graph *g, Opts *o);
 Dig tool_identity(const char *tool);
+int lock_hash(const char *path, char hex[65]);
+int oci_main(int argc, char **argv);
+extern char *mb_self;
 Dig host_cpu_id(void);
 
 #endif

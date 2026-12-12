@@ -59,7 +59,52 @@ static void usage(void) {
     exit(2);
 }
 
+/* deps.lock's hash: sha256 of it normalised as mkdeps.sh --hash does: '#' to the end of a line dropped, tabs to
+   spaces, runs of spaces to one, trimmed, empty lines dropped, each line ended by one newline */
+int lock_hash(const char *f, char hx[65]) {
+    Buf in = {0}, out = {0};
+    if (readfile(f, &in)) return -1;
+    for (char *l = in.p; l && *l;) {
+        char *e = strchr(l, '\n');
+        size_t n = e ? (size_t)(e - l) : strlen(l);
+        char *h = memchr(l, '#', n);
+        if (h) n = (size_t)(h - l);
+        Buf t = {0};
+        int sp = 0;
+        for (size_t i = 0; i < n; i++) {
+            char c = l[i] == '\t' ? ' ' : l[i];
+            if (c == ' ') {
+                sp = 1;
+                continue;
+            }
+            if (sp && t.n) bputc(&t, ' ');
+            sp = 0;
+            bputc(&t, c);
+        }
+        if (t.n) {
+            bput(&out, t.p, t.n);
+            bputc(&out, '\n');
+        }
+        free(t.p);
+        l = e ? e + 1 : NULL;
+    }
+    dig_hex(sha_buf(out.p ? out.p : "", out.n), hx);
+    free(in.p);
+    free(out.p);
+    return 0;
+}
+
+char *mb_self; /* this program: the tool of the actions it runs itself (oci) */
+static char *self_path(const char *argv0) {
+    char b[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
+    if (n > 0) return xstrndup(b, (size_t)n);
+    if (strchr(argv0, '/') && realpath(argv0, b)) return xstrdup(b);
+    return xstrdup(argv0); /* (found on PATH: the tool's identity looks it up there) */
+}
 int main(int argc, char **argv) {
+    mb_self = self_path(argv[0]);
+    if (argc > 1 && !strcmp(argv[1], "oci")) return oci_main(argc - 2, argv + 2);
     Opts o = {0};
     o.jobs = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (getenv("MICROBUILD_JOBS")) o.jobs = atoi(getenv("MICROBUILD_JOBS"));
@@ -105,34 +150,8 @@ int main(int argc, char **argv) {
            tabs to spaces, runs of spaces to one, trimmed, empty lines dropped, each line ended by one newline */
         if (!targets.n || strcmp(targets.v[0], "hash")) die("usage: microbuild lock hash [FILE]");
         const char *f = targets.n > 1 ? targets.v[1] : "deps.lock";
-        Buf in = {0}, out = {0};
-        if (readfile(f, &in)) die("cannot read %s", f);
-        for (char *l = in.p; l && *l;) {
-            char *e = strchr(l, '\n');
-            size_t n = e ? (size_t)(e - l) : strlen(l);
-            char *h = memchr(l, '#', n);
-            if (h) n = (size_t)(h - l);
-            Buf t = {0};
-            int sp = 0;
-            for (size_t i = 0; i < n; i++) {
-                char c = l[i] == '\t' ? ' ' : l[i];
-                if (c == ' ') {
-                    sp = 1;
-                    continue;
-                }
-                if (sp && t.n) bputc(&t, ' ');
-                sp = 0;
-                bputc(&t, c);
-            }
-            if (t.n) {
-                bput(&out, t.p, t.n);
-                bputc(&out, '\n');
-            }
-            free(t.p);
-            l = e ? e + 1 : NULL;
-        }
         char hx[65];
-        dig_hex(sha_buf(out.p ? out.p : "", out.n), hx);
+        if (lock_hash(f, hx)) die("cannot read %s", f);
         printf("%s\n", hx);
         return 0;
     }

@@ -52,6 +52,7 @@ Template words: `$cc $copts $src $srcs $out $objs $libs $linkopts`; any other wo
 | `gen` | `cmd` (a list: argv; or a string: `/bin/sh -c`, with `$(SRCS) $(OUTS) $(OUT) $(OUT_DIR)`), `srcs`, `outs`, `out_dirs` (directories written whole: removed before the command, stored file by file with modes and links, restored whole; an input under or holding one depends on it), `tools`, `env`, `cache` |
 | `test` | `cmd` (argv; a label is replaced by its outputs), `data`, `tools` (files outside the workspace it runs, an mcc: keyed by content), `env`, `shards` (N actions with `MB_SHARD`, `MB_SHARDS`), `cache` (default True: a passing test with the same key does not rerun). Logs: `build/.mb/test/...` |
 | `copy` | `srcs` to `build/<pkg>/<out_dir>/` |
+| `rootfs_image` | `cmd` (a `/bin/sh` command that writes `$(TAR)`: a root file system as a tar, deterministic: `SOURCE_DATE_EPOCH` is `epoch`, default 0), `srcs`, `tools`, `env`, `lock` (the lockfile: an input, its hash in the manifest as `org.superoptimizer.lock`), `arch` (default amd64). Outputs `<name>.tar` and `<name>.oci/`: an OCI image layout (oci-layout, index.json, blobs/sha256/: config, manifest, the tar as a zstd layer at level 19) and `<name>.tar.zst`, a link to the layer. The same tar gives the same digests anywhere; the layout step is `microbuild oci`, keyed by the microbuild binary. Publishing is outside the rule. |
 | `filegroup` / `alias` | `srcs` / `actual` |
 
 ### Example

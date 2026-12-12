@@ -435,6 +435,58 @@ static void rule_copy(Target *t) {
     }
 }
 
+/* rootfs_image: a root file system's tar, made by cmd (a /bin/sh command, hermetic: the declared env only, no
+   network), then an OCI image layout of it (microbuild oci). $(TAR): the tar cmd writes; $(SRCS), $(OUT_DIR).
+   srcs, tools: its inputs; lock: the lockfile whose hash the manifest carries (and which is an input); arch
+   (default amd64); epoch: SOURCE_DATE_EPOCH for the builder (default 0). Outputs: <name>.tar and <name>.oci/
+   (oci-layout, index.json, blobs/sha256/..., <name>.tar.zst: a link to the layer). */
+static void rule_rootfs(Target *t) {
+    Val *cmd = attr(t, "cmd");
+    if (!cmd || cmd->t != V_STR) terr(t, "cmd must be a string (a /bin/sh command that writes $(TAR))");
+    Strs srcs = {0}, tools = {0};
+    resolve_srcs(t, "srcs", &srcs);
+    resolve_srcs(t, "tools", &tools);
+    char *tn = fmt("%s.tar", t->name), *on = fmt("%s.oci", t->name);
+    char *tar = outpath(t, tn), *oci = outpath(t, on), *od = outpath(t, "");
+    const char *lock = attr_str(t, "lock", NULL);
+    char *lockp = lock ? path_norm(path_join(t->pkg, lock)) : NULL;
+    char lh[65] = "";
+    if (lockp && lock_hash(lockp, lh)) terr(t, fmt("cannot read the lockfile %s", lockp));
+    Action *a = graph_new_action(G);
+    char *S = join(&srcs);
+    char *c1 = subst(cmd->s, "$(SRCS)", S), *c2 = subst(c1, "$(TAR)", tar), *c3 = subst(c2, "$(OUT_DIR)", od);
+    spush(&a->argv, "/bin/sh");
+    spush(&a->argv, "-c");
+    spush(&a->argv, c3);
+    a->shell = 1;
+    Val *env = attr(t, "env");
+    if (env && env->t == V_DICT)
+        for (int i = 0; i < env->n; i++) spush_own(&a->env, fmt("%s=%s", env->k[i]->s, env->a[i]->s));
+    spush_own(&a->env, fmt("SOURCE_DATE_EPOCH=%s", attr_str(t, "epoch", "0")));
+    for (int i = 0; i < srcs.n; i++) spush(&a->inputs, srcs.v[i]);
+    for (int i = 0; i < tools.n; i++) spush(&a->inputs, tools.v[i]);
+    if (lockp) spush(&a->inputs, lockp);
+    add_out(a, t, tar);
+    a->desc = fmt("ROOTFS %s:%s", t->pkg, t->name);
+    Action *b = graph_new_action(G);
+    spush(&b->argv, mb_self);
+    spush(&b->argv, "oci");
+    spush(&b->argv, tar);
+    spush(&b->argv, oci);
+    spush(&b->argv, t->name);
+    spush(&b->argv, attr_str(t, "arch", "amd64"));
+    if (lockp) spush_own(&b->argv, fmt("org.superoptimizer.lock=sha256:%s", lh));
+    b->tool = xstrdup(mb_self);
+    spush(&b->inputs, tar);
+    if (sfind(&outpaths, oci) >= 0) terr(t, fmt("%s is the output of two actions", oci));
+    spush(&outpaths, oci);
+    spush(&b->outdirs, oci);
+    b->desc = fmt("OCI %s", oci);
+    spush(&t->outs, tar);
+    spush(&t->outs, oci);
+    free(tn), free(on), free(tar), free(oci), free(od), free(S), free(c1), free(c2), free(lockp);
+}
+
 /* c_binaries: one binary per source, compiled and linked in one step (make's `bin/%: %.c lib.a`): out is the source's
    path in the package without its extension, under out_dir */
 static void rule_c_binaries(Target *t) {
@@ -493,6 +545,7 @@ static void analyse(Target *t) {
     else if (!strcmp(t->rule, "gen")) rule_gen(t);
     else if (!strcmp(t->rule, "test")) rule_test(t);
     else if (!strcmp(t->rule, "copy")) rule_copy(t);
+    else if (!strcmp(t->rule, "rootfs_image")) rule_rootfs(t);
     else if (!strcmp(t->rule, "filegroup") || !strcmp(t->rule, "alias")) rule_group(t);
     else terr(t, "this rule is not implemented yet");
     t->analysed = 2;

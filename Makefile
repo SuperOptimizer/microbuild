@@ -3,7 +3,7 @@
 MCC ?= $(HOME)/.local/mcc/mcc
 EXT ?= $(dir $(MCC))linux-x64/ext
 CFLAGS := -static -std=c23 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -isystem $(EXT)/include
-SRC := $(wildcard src/*.c)
+SRC := $(sort $(wildcard src/*.c))
 build/microbuild: $(SRC) src/mb.h
 	@mkdir -p build
 	$(MCC) $(CFLAGS) -o $@ $(SRC) -L$(EXT)/lib -lzstd

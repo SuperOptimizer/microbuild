@@ -101,5 +101,22 @@ mbo :maybe && [ ! -e build/notmade ] && mkdir build/notmade && mbo :maybe && [ "
 printf 'v3\n' > in.txt && MICROBUILD_ROOT="$T/od" "$MB" -n > "$T/out" 2>&1; grep -q 'cp in.txt' "$T/out" && ! grep -q v3 build/inst/lib/a && ok "out_dirs: -n" || bad "out_dirs -n"
 cd "$T/ws"
 
+# rootfs_image: a builder's tar, then an OCI layout of it (zstd layer, the lock hash in the manifest); reproducible
+mkdir -p "$T/rf" && cd "$T/rf" && git init -q . && mkdir -p tree/etc && echo hi > tree/etc/motd && printf 'a x 1 p\n' > deps.lock
+cat > BUILD <<'EOF2'
+rootfs_image(name = "img", srcs = glob(["tree/**"]), lock = "deps.lock",
+             cmd = "tar --sort=name --mtime=@$SOURCE_DATE_EPOCH --owner=0 --group=0 --numeric-owner -cf $(TAR) -C tree .")
+EOF2
+mbr() { MICROBUILD_ROOT="$T/rf" MICROBUILD_CACHE="$T/rfcache$1" "$MB" :img > "$T/out" 2>&1; }
+if tar --version 2>/dev/null | grep -q GNU; then
+  mbr 1 && [ -f build/img.oci/oci-layout ] && [ -L build/img.oci/img.tar.zst ] && ok "rootfs_image: tar and OCI layout" || { bad "rootfs_image"; cat "$T/out"; }
+  m=$(sed 's/.*"digest":"sha256:\([0-9a-f]*\)".*/\1/' build/img.oci/index.json)
+  grep -q "org.superoptimizer.lock\":\"sha256:$("$MB" lock hash deps.lock)" build/img.oci/blobs/sha256/$m && ok "rootfs_image: the manifest carries the lock hash" || bad "rootfs_image lock annotation"
+  if command -v zstd > /dev/null; then zstd -dcq < build/img.oci/img.tar.zst | cmp -s - build/img.tar && ok "rootfs_image: the layer is the tar" || bad "rootfs_image layer"; fi
+  cp build/img.oci/index.json "$T/idx1"; rm -rf build; mbr 2 && cmp -s "$T/idx1" build/img.oci/index.json && ok "rootfs_image: the same image from an empty cache" || bad "rootfs_image not reproducible"
+  mbr 2 && [ "$(ran)" = 0 ] && ok "rootfs_image: no-op" || bad "rootfs_image no-op ran $(ran)"
+fi
+cd "$T/ws"
+
 [ $fails = 0 ] && echo "all passed" || echo "$fails failed"
 [ $fails = 0 ]
